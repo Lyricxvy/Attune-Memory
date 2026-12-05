@@ -1,56 +1,45 @@
-# dsh-attune-memory
+# 谐律 · Attune Memory
 
-[![tests](https://github.com/Lyricxvy/dsh-attune-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/Lyricxvy/dsh-attune-memory/actions/workflows/tests.yml)
-[![license: MIT](https://img.shields.io/badge/license-MIT-black.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
 
-跨会话长期记忆，支持 DeepSeek Harness 和独立 MCP 接入。事实默认保存在本机 SQLite，默认检索可离线运行。嵌入服务和向量索引可按配置选用。
+谐律为 AI 助手保存跨会话记忆。它能记录用户偏好、领域约定、当前状态和经历，并在后续对话需要时找回相关内容。默认使用本机 SQLite 和离线词法检索，无需 API Key 或模型服务。
 
-引擎只依赖 Python 标准库，可以脱离宿主单独运行；插件负责把它接进模型上下文，并提供查看与修改的界面。
+本文适用于基于 v0.4.0 候选的可移植运行分支。公开稳定版目前是 [v0.3.0](https://github.com/Lyricxvy/dsh-attune-memory/tree/main)，可移植改动见 [PR #1](https://github.com/Lyricxvy/dsh-attune-memory/pull/1)。
 
-## 记忆原理
+## 三分钟上手
 
-**记什么。** 每条记忆属于四类之一：画像、领域约定、当前状态、经历过的事。除此之外还带三个独立维度——主体（是谁的事）、作用域（在哪个话题下生效）、注入策略（是否每轮都需要）。它们互不替代，所以「很重要但很少用得上的事」可以存着而从不打扰上下文。
+需要 Git 和 Python 3.11 或更新版本。演示无需安装 Python 依赖。
 
-**怎么变。** 写入不是简单的追加。系统会先判断该忽略、新增、修正、合并、取代、归档还是删除；事实变了就把旧条目取代掉，写上失效时间与指向，旧版本永远可查。冲突不悄悄覆盖，而是并存、标注、事后可解释。
-
-**怎么用。** 记忆从三条通道进入上下文：一条教模型何时该查记忆的常量手册；一段放在 system prompt 里的稳定事实，任何压缩都折不掉；以及每轮按当前问题检索出来的相关记忆，插在提问之前。
-
-![架构](docs/assets/memory-architecture.svg)
-
-```
-用户消息
-   │
-   ├─ 手册      system prompt   「什么时候该用记忆」
-   ├─ 稳定事实  system prompt   常驻的画像与长期约定
-   └─ 相关记忆  pre-step        按本轮问题检索，插在提问之前
-                        │
-                        ▼
-            插件（Node） ⇄ stdio JSON-RPC ⇄ 引擎（Python + SQLite）
-```
-
-## 快速开始
-
-独立运行可在 `engine` 目录执行 `python bootstrap.py --demo`。Cursor、Claude Desktop 和 Docker Compose 接入见[引擎 Quickstart](engine/README.md#quickstart)。
-
-```bash
-git clone https://github.com/Lyricxvy/dsh-attune-memory.git
+```sh
+git clone --branch feature/portable-runtime https://github.com/Lyricxvy/dsh-attune-memory.git
 cd dsh-attune-memory/engine
-python -m unittest discover -s tests
-python -m eval.run_eval
+python bootstrap.py --demo
 ```
 
-引擎也可以直接当库用：
+看到 `Demo passed` 表示写入、重开数据库和检索都已成功。演示使用临时库和示例记忆。要初始化自己的持久库，可在同一目录运行 `python bootstrap.py`。通过 `ATTUNE_DB_PATH` 为多个宿主指定同一个绝对数据库路径。
 
-```python
-from attune_memory import Memory
+## 接入你的工具
 
-m = Memory("memory.db")
-m.add("用户在做 DSH 插件开发", type="state", subtype="goal", importance="important")
-print(m.read_for_context(query="DSH 插件怎么调试")["context"]["text"])
-```
+| 用法 | 接入方式 |
+| --- | --- |
+| DeepSeek Harness | 按[插件安装指南](INSTALL.md)配置 profile 并重启。插件负责向对话注入相关记忆，并提供管理界面。 |
+| Cursor / Claude Desktop | 在 `engine` 目录运行 `python -m pip install .`，再导入对应的 [Cursor 模板](engine/examples/cursor_mcp.json)或 [Claude Desktop 模板](engine/examples/claude_desktop_config.json)。MCP 提供只读的 `memory_search` 工具。 |
+| Docker Compose | 在 `engine` 目录运行 `docker compose up --build -d`。MCP HTTP 默认从本机 `http://127.0.0.1:8765/mcp` 接入，需要 Bearer 令牌。SQLite 数据保存在命名卷中。 |
 
-接入宿主需要改 profile 并重启应用，步骤见 [INSTALL.md](INSTALL.md)。
+各宿主的路径、HTTP 令牌和排障步骤见[引擎 Quickstart](engine/README.md#quickstart)。
 
-## 许可证
+## 记忆如何工作
 
-MIT，见 [LICENSE](LICENSE)。
+- **写入**会判断一条候选记忆是否值得保留、是否与已有事实重复，以及是否应修正或取代旧事实。
+- **检索**结合查询、作用域和有效期选取记忆。接入 DeepSeek Harness 后，常驻记忆和本轮相关记忆按各自的注入条件进入上下文。
+- **管理**可通过 DeepSeek Harness 查看记忆及变更历史，修改、遗忘或恢复条目。整体结构见[架构说明](docs/DESIGN.md)。
+
+## 可选配置
+
+引擎读取环境变量，也可安装 dotenv 扩展后使用 [.env.example](engine/.env.example) 创建自己的配置。可选嵌入服务包括 OpenAI 和 Ollama，向量索引可用 SQLite、Chroma 或 Milvus。SQLite 始终保存事实和变更历史。启用外部嵌入服务后，索引和检索会向所配置的服务发送记忆正文或查询。设置和重建步骤见[配置说明](engine/README.md#可选配置与语义检索)。
+
+## 验证与许可
+
+引擎、插件和 Docker Compose 已通过 [GitHub Actions](https://github.com/Lyricxvy/dsh-attune-memory/pull/1/checks)。CI 覆盖容器启动、HTTP 鉴权和 MCP 握手。桌面宿主与真实外部服务的联调仍待验证。
+
+项目使用 [MIT 许可证](LICENSE)。
