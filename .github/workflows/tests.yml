@@ -61,9 +61,19 @@ jobs:
       - run: docker compose up --build --detach
       - name: 验证 HTTP 鉴权与容器内演示
         run: |
-          status=$(curl --silent --show-error --retry 15 --retry-connrefused --retry-delay 2 \
+          status=$(curl --silent --show-error --retry 15 --retry-all-errors --retry-delay 2 --max-time 5 \
             --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8765/mcp)
           test "$status" = 401
+          bearer=$(docker compose exec -T memory cat /data/mcp-token)
+          curl --silent --show-error --fail \
+            --header "Authorization: Bearer $bearer" \
+            --header 'Content-Type: application/json' \
+            --header 'Accept: application/json, text/event-stream' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"compose-smoke","version":"1"}}}' \
+            http://127.0.0.1:8765/mcp \
+            | jq --exit-status '.result.serverInfo.name == "attune-memory"'
           docker compose exec -T memory attune-setup --demo
+      - if: failure()
+        run: docker compose logs --no-color
       - if: always()
         run: docker compose down --volumes
