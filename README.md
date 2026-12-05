@@ -3,7 +3,7 @@
 [![tests](https://github.com/Lyricxvy/dsh-attune-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/Lyricxvy/dsh-attune-memory/actions/workflows/tests.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-black.svg)](LICENSE)
 
-给 [DeepSeek Harness](https://github.com/deepseek-ai) 用的跨会话长期记忆。它记的不是聊天记录，而是关于一个人的稳定事实：他是谁、他在做什么、他希望怎么被回答。记忆全部存在本机 SQLite，不上传任何服务器。
+跨会话长期记忆，支持 DeepSeek Harness 和独立 MCP 接入。事实默认保存在本机 SQLite，默认检索可离线运行。嵌入服务和向量索引可按配置选用。
 
 引擎只依赖 Python 标准库，可以脱离宿主单独运行；插件负责把它接进模型上下文，并提供查看与修改的界面。
 
@@ -29,6 +29,8 @@
 ```
 
 ## 快速开始
+
+独立运行可在 `engine` 目录执行 `python bootstrap.py --demo`。Cursor、Claude Desktop 和 Docker Compose 接入见[引擎 Quickstart](engine/README.md#quickstart)。
 
 ```bash
 git clone https://github.com/Lyricxvy/dsh-attune-memory.git

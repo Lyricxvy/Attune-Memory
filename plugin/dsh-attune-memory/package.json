@@ -12,6 +12,9 @@
   "engines": {
     "node": ">=22.19.0"
   },
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -29,6 +32,7 @@
     "lib/engine.js",
     "lib/recall.js",
     "lib/extract.js",
+    "lib/message.js",
     "lib/tools.js",
     "lib/routes.js",
     "lib/ui.js",
