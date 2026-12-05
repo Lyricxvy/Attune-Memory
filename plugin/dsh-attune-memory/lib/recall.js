@@ -66,10 +66,8 @@ export class Recall {
   #manualBase = ''
   #selfHeal = ''
   #hasMemory = false
-  /** 当前轮次与"上一次把自愈指令放出去"的轮次（O2 频率控制）。 */
-  #turnClock = 0
-  #healAt = -SELF_HEAL_EVERY // 首轮就应该带一次：新会话最需要知道"看不到不代表没有"
-  #healVisible = false
+  #turns = new Map()
+  #refreshing = null
   #stableText = ''
   #stableIds = []
   #seen = new Map()
@@ -90,24 +88,19 @@ export class Recall {
    * S1 通道的正文：引擎自带的用法手册。
    * 引擎没起来时返回空串，宁可少说也不胡说；自愈段按 SELF_HEAL_EVERY 轮一次拼进来。
    */
-  get manual() {
+  manualFor(sessionId) {
     if (!this.#manualBase) return ''
-    if (!this.#healVisible || !this.#selfHeal) return this.#manualBase
+    if (!this.#healVisible(sessionId)) return this.#manualBase
     return `${this.#manualBase}\n\n${this.#selfHeal}`
   }
 
-  /**
-   * 轮次推进时决定这一轮要不要带自愈指令。
-   * 放在这里而不是 getter 里，是因为 getter 一个 step 内可能被调多次——
-   * 中途改文本会让系统提示在同一个 step 内变化，反而破坏前缀缓存。
-   */
-  noteTurn(turn) {
-    const t = Number(turn)
-    if (!Number.isFinite(t) || t <= this.#turnClock) return
-    this.#turnClock = t
-    const due = this.#hasMemory && Boolean(this.#selfHeal) && t - this.#healAt >= SELF_HEAL_EVERY
-    this.#healVisible = due
-    if (due) this.#healAt = t
+  noteTurn(sessionId) {
+    this.#turns.set(sessionId, (this.#turns.get(sessionId) ?? 0) + 1)
+  }
+
+  #healVisible(sessionId) {
+    const turn = this.#turns.get(sessionId)
+    return Boolean(turn && (turn - 1) % SELF_HEAL_EVERY === 0 && this.#hasMemory && this.#selfHeal)
   }
 
   /** S2 通道的正文：稳定事实块。必须是同步可读的，所以只返回缓存。 */
@@ -119,10 +112,11 @@ export class Recall {
     return this.#lastError
   }
 
-  /** 刷新 S/C 两个通道的常量与稳定块。启动时调一次，之后每次写操作与回合结束时调。 */
-  async refresh() {
-    try {
-      const res = await this.#engine.call('read_for_context', {})
+  /** 并发装配共用一次读取。写入后重新排队，以免装配使用撤销前的结果。 */
+  refresh({ afterWrite = false } = {}) {
+    if (this.#refreshing && !afterWrite) return this.#refreshing
+    const current = Promise.resolve().then(() => this.#engine.call('read_for_context', {})).then((res) => {
+      if (this.#refreshing !== current) return false
       if (typeof res?.manual_base === 'string') this.#manualBase = res.manual_base
       else if (typeof res?.manual === 'string') this.#manualBase = res.manual
       if (typeof res?.self_heal === 'string') this.#selfHeal = res.self_heal
@@ -133,11 +127,16 @@ export class Recall {
         this.#stableIds = Array.isArray(res?.stable?.ids) ? res.stable.ids : []
       }
       return true
-    } catch (error) {
+    }).catch((error) => {
+      if (this.#refreshing !== current) return false
       this.#lastError = error
       this.#log?.warn?.(`dsh-attune-memory: 读取常驻记忆失败（保留上一版）：${error?.message ?? error}`)
       return false
-    }
+    }).finally(() => {
+      if (this.#refreshing === current) this.#refreshing = null
+    })
+    this.#refreshing = current
+    return current
   }
 
   /** 压缩结束：本会话的注入块已被遮蔽，去重集合作废，下一轮整块重建。 */
@@ -147,6 +146,7 @@ export class Recall {
     this.#compacted.add(sessionId)
   }
   forgetSession(sessionId) {
+    this.#turns.delete(sessionId)
     this.#pendingReinject.delete(sessionId)
     this.#seen.delete(sessionId)
     this.#lastInject.delete(sessionId)
@@ -154,11 +154,11 @@ export class Recall {
   }
 
   /** 给 `memory_probe` 用的自检快照（只读，不改任何状态）。 */
-  probe() {
+  probe(sessionId) {
     const sessions = [...this.#lastInject.entries()].map(([id, v]) => ({ sessionId: id, ...v }))
     return {
-      manualChars: this.manual.length,
-      selfHealVisible: this.#healVisible,
+      manualChars: this.manualFor(sessionId).length,
+      selfHealVisible: this.#healVisible(sessionId),
       stableChars: this.#stableText.length,
       stableIds: this.#stableIds,
       sessions,
@@ -204,7 +204,10 @@ export class Recall {
     const stillThere = history.some(seen) || decision.messages.some(seen)
     const afterCompaction = this.#compacted.delete(sessionId)
     if (stillThere) {
-      void this.#record({ counters: { inject_visible: 1 }, observation: { kind: 'inject-visible', subject: last.injectId } })
+      void this.#record({
+        counters: { context_retained_blocks: 1, inject_visible: 1 },
+        observation: { kind: 'inject-visible', subject: last.injectId },
+      })
       return
     }
     void this.#record({
@@ -270,6 +273,12 @@ export class Recall {
     }
 
     const text = res?.context?.text ?? ''
+    if (res?.debug && typeof res.debug === 'object') {
+      void this.#record({
+        counters: { context_rendered_items: res?.context?.ids?.length ?? 0 },
+        observation: { kind: 'read', detail: JSON.stringify(res.debug) },
+      })
+    }
     // 稳定块可能刚变（别的地方写过库），顺手同步给 S2 通道的缓存。
     if (typeof res?.stable?.text === 'string' && res.stable.text !== this.#stableText) {
       this.#stableText = res.stable.text
@@ -308,7 +317,7 @@ export class Recall {
     this.#lastInject.set(sessionId, { turn, injectId, ids })
     // 只有真正 splice 进决策的这一批 id 才记 inject_count（模块 4）。
     void this.#record({
-      counters: { inject_turns: 1, inject_expected: ids.length || 1 },
+      counters: { inject_turns: 1, inject_expected: ids.length, context_assembled_items: ids.length },
       ...(ids.length > 0 ? { injected_ids: ids } : {}),
     })
     this.#injectedTurns.add(turnKey)

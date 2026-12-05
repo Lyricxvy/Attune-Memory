@@ -16,13 +16,13 @@ const ROW = {
   id: "m-1-2",
   type: "profile",
   subtype: "identity",
-  content: "用户叫李四。",
+  content: "用户叫样例用户甲。",
   status: "active",
   importance: "key",
   injection_policy: "always",
   scope: "global",
   confidence: 0.95,
-  keywords: ["李四"],
+  keywords: ["样例用户甲"],
   updated_at: "2026-11-14T02:00:00Z"
 };
 
@@ -133,6 +133,9 @@ try {
   assert.equal(page.statusCode, 200);
   assert.match(page.headers["content-type"], /text\/html/);
   assert.equal(page.body, PAGE_HTML);
+  const script = page.body.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script, "standalone page includes its inline controller");
+  assert.doesNotThrow(() => new Function(script), "standalone controller parses as JavaScript");
 
   // list passes filters through to the engine and wraps them as { ok, rows }
   const list = await call("GET", "/api/list?status=active&type=profile&subtype=identity&domain_key=study&policy=always&limit=50&offset=10");
@@ -155,9 +158,9 @@ try {
   assert.equal(explain.json.explain.timeline.length, 1);
 
   // update: keywords string → array, wrapper .row
-  const updated = await call("POST", "/api/update", { id: "m-1-2", content: "用户叫李四，备考 2027。", keywords: "李四, 考研, 2027", importance: "key" });
+  const updated = await call("POST", "/api/update", { id: "m-1-2", content: "用户叫样例用户甲，备考 2027。", keywords: "样例用户甲, 考研, 2027", importance: "key" });
   assert.equal(updated.json.ok, true);
-  assert.deepEqual(updated.json.row.keywords, ["李四", "考研", "2027"]);
+  assert.deepEqual(updated.json.row.keywords, ["样例用户甲", "考研", "2027"]);
 
   // update with a bad enum → 400 and the legal values survive in the message
   const bad = await call("POST", "/api/update", { id: "m-1-2", importance: "super-high" });
@@ -168,8 +171,10 @@ try {
   // forget / restore / hard delete
   const soft = await call("POST", "/api/forget", { id: "m-1-2", reason: "测试" });
   assert.equal(soft.json.row.status, "deleted");
+  const beforeHard = calls.length;
   const hard = await call("POST", "/api/forget", { id: "m-1-2", hard: true, reason: "测试" });
   assert.equal(hard.json.purged, true);
+  assert.deepEqual(calls.slice(beforeHard), [["purge", { id: "m-1-2", reason: "测试", forget_first: true }]]);
   const back = await call("POST", "/api/restore", { id: "m-1-2", reason: "测试" });
   assert.equal(back.json.row.status, "active");
 

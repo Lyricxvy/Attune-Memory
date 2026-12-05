@@ -15,9 +15,10 @@
  * 写入（ADR-006）：模型工具为主，`turn/end` 的确定性句式抽取为辅。
  * 引擎（ADR-008）：常驻 Python 子进程 + stdio JSON-RPC；任何一步失败都 fail-open。
  */
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { EngineClient } from './engine.js'
 import { extractCandidates } from './extract.js'
@@ -34,10 +35,12 @@ export const inject = ['tools', 'systemPrompt']
 const MANUAL_ORDER = 150
 /** S2 通道位置：紧跟手册之后、仍在 system prompt 内。 */
 const STABLE_ORDER = 155
+const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000
 
 export function apply(ctx, config = {}) {
   const settings = resolveConfig(config)
   const log = ctx.logger ?? console
+  const manualSupplement = readSupplement(settings.manualFile, log)
 
   const engine = new EngineClient({
     python: settings.python,
@@ -51,19 +54,30 @@ export function apply(ctx, config = {}) {
     debug: settings.debug,
   })
   const recall = new Recall({ engine, log })
+  const manualFor = (context) => [recall.manualFor(String(context?.agent?.session?.id ?? '')), manualSupplement]
+    .filter(Boolean).join('\n\n')
   let disposed = false
 
   /** 会话 → 本回合待抽取的真人消息（turn/end 时消费）。 */
   const pendingTexts = new Map()
   /** M2：会话 → 最近 5 句真人原话（只在内存里，用来把碎片拼成一句可读的自述）。 */
   const recentTexts = new Map()
-  /** 会话 → 本回合开始时刻（ISO）。抽取只在该时刻之后没有"模型自己写的"变更时进行。 */
-  const turnStart = new Map()
+  /** 会话 → 该回合是否已经通过模型工具写入。 */
+  const turns = new Map()
 
-  ctx.effect(() => () => {
-    disposed = true
-    recall.forgetSession('*')
-    engine.close()
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      void engine.call('tick').catch((error) => {
+        log.warn?.(`dsh-attune-memory: 计划维护失败：${error?.message ?? error}`)
+      })
+    }, MAINTENANCE_INTERVAL_MS)
+    timer.unref?.()
+    return () => {
+      disposed = true
+      clearInterval(timer)
+      recall.forgetSession('*')
+      engine.close()
+    }
   })
 
   // ---------------------------------------------------------------- S 通道
@@ -71,7 +85,8 @@ export function apply(ctx, config = {}) {
     name: 'memory:manual',
     order: MANUAL_ORDER,
     // 常量手册：文本一旦稳定，system 节点就不动，KV 前缀不会被我们自己打断。
-    text: () => recall.manual,
+    interpolate: false,
+    text: manualFor,
   })
 
   // ---------------------------------------------------------------- S2 通道
@@ -80,21 +95,48 @@ export function apply(ctx, config = {}) {
   ctx.systemPrompt.section({
     name: 'memory:stable',
     order: STABLE_ORDER,
+    interpolate: false,
     // 绝不能带时间词：文本每轮都变，system 节点就每轮变，KV 前缀每轮断一次。
     text: () => recall.stableText,
+  })
+
+  // 新版宿主在 agent/pre-step 之前就取好了 system sections。
+  // 在装配 waterfall 内等待读取，首个请求也能拿到当前授权的内容。
+  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+    const presentation = await next()
+    if (disposed) return presentation
+    const available = await recall.refresh()
+    return {
+      ...presentation,
+      sections: presentation.sections.map((section) => {
+        if (section.name === 'memory:manual') {
+          return { ...section, text: manualFor(context) }
+        }
+        if (section.name === 'memory:stable') return { ...section, text: available ? recall.stableText : '' }
+        return section
+      }),
+    }
   })
 
   // ---------------------------------------------------------------- 写点
   // W-1.3：task 作用域的默认任务键 = 当前会话。任务级状态（"这轮在打包"）写进来
   // 只在本会话可见，不会漏成别人的全局事实。
-  let currentSessionId = null
+  const sessionFromTool = (execution) => execution?.session ?? execution?.agent?.session
   for (const tool of buildTools(engine, {
-    onWrite: () => {
-      void recall.refresh()
+    onWrite: (turn) => {
+      if (turn && turns.get(turn.sessionId) === turn) turn.written = true
+      void recall.refresh({ afterWrite: true })
     },
     domainFor: (value) => guessDomain(String(value ?? '')),
-    probe: () => recall.probe(),
-    taskKey: () => (currentSessionId ? `session:${currentSessionId}` : undefined),
+    probe: (execution) => recall.probe(String(sessionFromTool(execution)?.id ?? '')),
+    toolTurn: (execution) => {
+      const id = sessionFromTool(execution)?.id
+      return id == null ? undefined : turns.get(String(id))
+    },
+    taskKey: (execution) => {
+      const id = sessionFromTool(execution)?.id
+      return id == null ? undefined : `session:${id}`
+    },
   })) {
     try {
       ctx.tools.register(tool)
@@ -109,7 +151,7 @@ export function apply(ctx, config = {}) {
   // （headless）里也必须能用，管理页只是"在场就挂"的附加能力。
   ctx.inject?.(['connection', 'webServer'], (webCtx) => {
     try {
-      const disposeRoutes = registerRoutes(webCtx, { engine, log })
+      const disposeRoutes = registerRoutes(webCtx, { engine, log, onWrite: () => { void recall.refresh({ afterWrite: true }) } })
       webCtx.effect(() => () => {
         try {
           disposeRoutes?.()
@@ -128,7 +170,6 @@ export function apply(ctx, config = {}) {
     try {
       if (disposed || !event || typeof event.type !== 'string') return
       const sessionId = String(session?.id ?? 'unknown')
-      currentSessionId = sessionId
 
       if (event.type === 'compaction/end') {
         // data.error 为真表示压缩失败，此时历史没被替换，不需要重注入。
@@ -158,20 +199,18 @@ export function apply(ctx, config = {}) {
       }
 
       if (event.type === 'turn/start') {
-        // v0.3.0（W-2.4）：引擎时间戳精确到毫秒，这里也必须保留毫秒，
-        // 否则 "13:00:00Z" 在字符串比较里**小于** "13:00:00.456Z"，
-        // 本轮模型写的记忆会被判成"发生在 turn 之前"，skipped 永远记不上。
-        turnStart.set(sessionId, new Date().toISOString())
+        recall.noteTurn(sessionId)
+        turns.set(sessionId, { sessionId, written: false })
         return
       }
 
       if (event.type === 'turn/end') {
         const texts = pendingTexts.get(sessionId)
         pendingTexts.delete(sessionId)
-        const since = turnStart.get(sessionId)
-        turnStart.delete(sessionId)
-        if (texts && texts.length > 0 && since) {
-          void extractAndStore(texts, sessionId, since, recentTexts.get(sessionId) ?? [])
+        const turn = turns.get(sessionId)
+        turns.delete(sessionId)
+        if (settings.extractFallback && texts && texts.length > 0 && turn) {
+          void extractAndStore(texts, turn, recentTexts.get(sessionId) ?? [])
         }
         // 回合结束顺手刷新稳定块：别的地方（工具/另一个会话）可能刚写过库。
         void recall.refresh()
@@ -181,7 +220,7 @@ export function apply(ctx, config = {}) {
       if (event.type === 'session/disposed') {
         pendingTexts.delete(sessionId)
         recentTexts.delete(sessionId)
-        turnStart.delete(sessionId)
+        turns.delete(sessionId)
         recall.forgetSession(sessionId)
       }
     } catch (error) {
@@ -194,42 +233,41 @@ export function apply(ctx, config = {}) {
    *
    * 但先问一句"这轮模型自己写过吗"：主通道已经记过的东西，兜底再记一遍就是重复。
    * P8 真跑时这里翻过车 —— 同一句自我介绍被写了两遍，一条 0.95 一条 0.65，
-   * 槽位还因为 domain_key 不同而互不覆盖。判据是变更流水的 actor：工具写的记 'user'，
-   * 抽取写的记 'inferred'，只认前者。
+   * 只检查宿主明确关联到本轮的工具写入。缺少会话上下文时走正常准入和去重。
    */
-  async function extractAndStore(texts, sessionId, since, history = []) {
+  async function extractAndStore(texts, turn, history = []) {
     // 四计数：抽取通道以前是"静默失败"的代名词 —— preview 挂了几个月，
     // 落库 0 条，界面上看不出任何异常。现在每次 turn/end 都把"试了几次/写成几条/
     // 被闸门拦下几条/失败几次"记进 memory_counter，诊断面板与 memory_probe 都能看见。
     const tally = { attempt: 0, written: 0, blocked: 0, failed: 0 }
-    try {
-      const changes = await engine.call('recent', { since, limit: 50 })
-      if (Array.isArray(changes) && changes.some((change) => change?.actor === 'user')) {
-        log.info?.('dsh-attune-memory: 本轮模型已自行写入记忆，跳过兜底抽取')
-        await recordExtract(tally, { skipped: 1 })
-        return
-      }
-    } catch (error) {
-      log.debug?.(`dsh-attune-memory: 查询变更流水失败（继续抽取）：${error?.message ?? error}`)
-      tally.failed += 1
+    if (turn.written) {
+      await recordExtract(tally, { skipped: 1 })
+      return
     }
 
     const tryOne = async (body) => {
-      const candidates = extractCandidates(body, { sourceConversationId: sessionId })
+      const candidates = extractCandidates(body, { sourceConversationId: turn.sessionId })
       for (const candidate of candidates) {
+        candidate.metadata = { ...candidate.metadata, operation_origin: 'fallback_extraction' }
         tally.attempt += 1
         try {
           // W2：先走候选预览，拿到"会怎么落库"再决定写不写。
-          // "该不该记"的判定只留在引擎里，插件不自己臆断；被拦下的那条
-          // 由引擎记进丢弃日志（人能在诊断面板里看见为什么不记）。
           const plan = await engine.call('preview', candidate)
-          if (!plan || plan.would === 'ignore') {
+          if (plan?.would === 'ignore') {
             tally.blocked += 1
-            log.debug?.(`dsh-attune-memory: 候选被闸门拦下（${plan?.reason ?? '未给出理由'}）`)
+            log.debug?.(`dsh-attune-memory: 候选被闸门拦下（${plan.reason ?? '未给出理由'}）`)
             continue
           }
-          await engine.call('add', candidate)
-          tally.written += 1
+          if (!plan?.would) throw new Error('preview 响应缺少 would')
+          const result = await engine.call('add', candidate)
+          if (result?.action === 'ignore') {
+            tally.blocked += 1
+            log.debug?.(`dsh-attune-memory: 候选提交时被拦下（${result.reason ?? '未给出理由'}）`)
+          } else if (['add', 'touch', 'update', 'supersede'].includes(result?.action)) {
+            tally.written += 1
+          } else {
+            throw new Error(`add 响应中的 action 无效：${result?.action}`)
+          }
         } catch (error) {
           tally.failed += 1
           log.debug?.(`dsh-attune-memory: 抽取写入失败（忽略）：${error?.message ?? error}`)
@@ -276,8 +314,7 @@ export function apply(ctx, config = {}) {
     const decision = await next()
     if (disposed) return decision
     try {
-      if (!recall.manual) await recall.refresh() // 首次装配前把手册补上
-      recall.noteTurn(payload?.turn) // O2：自愈指令的频控按轮推进
+      if (!recall.manualFor()) await recall.refresh()
       return await recall.inject(payload, decision)
     } catch (error) {
       // 注入失败必须放行原始消息：宁可这一轮没有记忆，也不能没有用户的话。
@@ -289,14 +326,29 @@ export function apply(ctx, config = {}) {
   // 启动时就拉一次，让第一轮的 S1/S2 通道就有内容（失败也无所谓，pre-step 会再试）。
   void recall.refresh()
 
-  log.info?.(`dsh-attune-memory: 已挂载（engine=${settings.engineDir}，db=${settings.dbPath}）`)
+  log.info?.('dsh-attune-memory: 服务已挂载')
+}
+
+function readSupplement(path, log) {
+  if (!path) return ''
+  try {
+    const info = statSync(path)
+    if (!info.isFile() || info.size > 4096) throw new Error('invalid file')
+    return readFileSync(path, 'utf8').trim()
+  } catch {
+    log.warn?.('dsh-attune-memory: 无法加载补充提示，请检查配置文件与 4 KiB 长度限制')
+    return ''
+  }
 }
 
 function resolveConfig(config) {
-  const engineDir = config.engineDir ?? process.env.DSH_ATTUNE_MEMORY_ENGINE_DIR
-  if (!engineDir) throw new Error('dsh-attune-memory: 缺少 engineDir 配置（或环境变量 DSH_ATTUNE_MEMORY_ENGINE_DIR）')
+  const engineDir = config.engineDir || process.env.DSH_ATTUNE_MEMORY_ENGINE_DIR
+    || fileURLToPath(new URL('../../../engine/', import.meta.url))
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-  const dbPath = config.dbPath ?? process.env.DSH_ATTUNE_MEMORY_DB ?? join(home, 'attune-memory', 'memory.db')
+  const currentDb = join(home, 'attune-memory', 'memory.db')
+  const legacyDb = join(home, 'memory', 'memory.db')
+  const dbPath = config.dbPath || process.env.ATTUNE_DB_PATH?.trim() || process.env.DSH_ATTUNE_MEMORY_DB?.trim()
+    || (statSync(legacyDb, { throwIfNoEntry: false })?.isFile() && !existsSync(currentDb) ? legacyDb : currentDb)
   // SQLite 不会替我们建目录；第一次跑就崩在这里会让人以为是引擎坏了。
   try {
     mkdirSync(dirname(dbPath), { recursive: true })
@@ -309,6 +361,9 @@ function resolveConfig(config) {
     engineModule: config.engineModule ?? process.env.DSH_ATTUNE_MEMORY_ENGINE_MODULE ?? 'attune_memory.rpc',
     python: config.python ?? process.env.DSH_ATTUNE_MEMORY_PYTHON ?? 'python',
     timeoutMs: Number(config.timeoutMs ?? 5000),
+    manualFile: config.manualFile || process.env.ATTUNE_DSH_PROMPT_FILE,
+    extractFallback: config.extractFallback ?? !['0', 'false', 'off'].includes(
+      String(process.env.ATTUNE_DSH_EXTRACT_FALLBACK || '').toLowerCase()),
     debug: config.debug === true,
   }
 }

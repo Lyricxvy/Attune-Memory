@@ -6,7 +6,7 @@
  * 页面里所有 fetch 都是同源相对路径，因此浏览器自带的 Cookie 会随请求带上，
  * 服务端据此过信任栅栏。
  */
-export const PAGE_HTML = `<!doctype html>
+export const PAGE_HTML = String.raw`<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -271,6 +271,8 @@ export const PAGE_HTML = `<!doctype html>
     var timeline = d.timeline || [];
     var versions = d.versions || [];
     var related = d.related || {};
+    var canAlways = cur.type === 'profile' && cur.subject_type === 'user' && cur.scope === 'global' &&
+      ['identity', 'interaction', 'constraint'].includes(cur.subtype);
 
     var html = '';
     html += '<div class="field"><label>内容</label><textarea id="d-content">' + esc(cur.content) + '</textarea></div>';
@@ -285,7 +287,9 @@ export const PAGE_HTML = `<!doctype html>
         }).join('') + '</select></div>' +
       '<div class="field"><label>注入策略</label><select id="d-policy">' +
         ['always', 'contextual', 'on_demand', 'never'].map(function (v) {
-          return '<option value="' + v + '"' + (cur.injection_policy === v ? ' selected' : '') + '>' + v + '</option>';
+          var blocked = v === 'always' && !canAlways;
+          return '<option value="' + v + '"' + (cur.injection_policy === v ? ' selected' : '') +
+            (blocked ? ' disabled' : '') + '>' + (blocked ? 'always 当前类型或作用域不可用' : v) + '</option>';
         }).join('') + '</select></div>' +
       '<div class="field"><label>置信度</label><input id="d-confidence" type="number" step="0.05" min="0" max="1" value="' + esc(cur.confidence) + '"></div>' +
       '<div class="field"><label>领域</label><input id="d-domain" type="text" value="' + esc(cur.domain_key || '') + '" disabled></div>' +
@@ -356,6 +360,14 @@ export const PAGE_HTML = `<!doctype html>
       confidence: Number(el('d-confidence').value),
       reason: (el('d-reason') && el('d-reason').value.trim()) || '用户在管理页修改',
     };
+    if (body.injection_policy === 'always') {
+      if (el('d-policy').selectedOptions[0]?.disabled) {
+        toast('请选择当前记忆可用的注入策略', true);
+        return;
+      }
+      if (!confirm('允许保存后的内容进入每轮对话上下文？')) return;
+      body.confirm_always = true;
+    }
     api('/api/update', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

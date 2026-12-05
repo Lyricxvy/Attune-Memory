@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "attune-memory": {
+      "command": "attune-mcp",
+      "args": [],
+      "env": {"ATTUNE_MCP_TRANSPORT": "stdio", "ATTUNE_LOG_LEVEL": "INFO"}
+    }
+  }
+}

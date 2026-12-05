@@ -36,6 +36,15 @@ def normalize(text: str) -> str:
     return s.strip()
 
 
+_CJK_SPACING = re.compile(r"(?<=[\u3400-\u9fff]) +| +(?=[\u3400-\u9fff])")
+
+
+def fact_text(text: str) -> str:
+    """比较正文时保留技术符号、数值标点和英文单词边界。"""
+    folded = " ".join(unicodedata.normalize("NFKC", text).lower().split())
+    return _CJK_SPACING.sub("", folded).rstrip("。.！!")
+
+
 def grams(text: str, n: int = 2) -> list[str]:
     """字符 n-gram（默认二元组），给倒排索引做"近似子串"召回。
 
@@ -60,7 +69,7 @@ def split_keywords(keywords: str | list[str] | None) -> list[str]:
     if not keywords:
         return []
     if isinstance(keywords, (list, tuple)):
-        raw = [str(k) for k in keywords]
+        raw = [str(k) for k in keywords if k is not None]
     else:
         raw = re.split(r"[\s,，;；]+", str(keywords))
     seen: list[str] = []
@@ -76,6 +85,8 @@ def join_keywords(keywords: str | list[str] | None) -> str:
 
 
 _SPLIT_RE = re.compile(r"[\s，。、；：？！,.;:?!（）()【】\[\]“”\"'—·…]+")
+_TECH_IDENTIFIER = re.compile(r"([a-z0-9]+(?:[_.+-][a-z0-9]+)+)", re.I)
+_LATIN_TOKEN = re.compile(r"[a-z0-9][a-z0-9_.+#-]*")
 _STOP_SET = frozenset(STOP_CHARS)
 
 #: 多字虚词：查询里它们把实词粘成一段，必须当分隔符。
@@ -128,9 +139,18 @@ def _chunk(piece: str, size: int = 4) -> list[str]:
     中文没有空格，一段连续汉字可能 10 个字没有停用字（"用户主要备考数学一"）。
     整段拿去匹配几乎必然失败，所以按 4 字粗切成"能落地的片段"。
     """
-    if len(piece) <= 8:
+    if len(piece) <= 8 or _LATIN_TOKEN.fullmatch(piece):
         return [piece]
     return [piece[i:i + size] for i in range(0, len(piece), size)]
+
+
+def _index_pieces(text: str) -> list[str]:
+    chunks = _TECH_IDENTIFIER.split(unicodedata.normalize("NFKC", text).lower())
+    return [
+        piece
+        for index, chunk in enumerate(chunks)
+        for piece in ([chunk] if index % 2 else _pieces(chunk))
+    ]
 
 
 def auto_keywords(content: str, limit: int = 8) -> list[str]:
@@ -141,7 +161,7 @@ def auto_keywords(content: str, limit: int = 8) -> list[str]:
     if not content:
         return []
     out: list[str] = []
-    for piece in _pieces(content):
+    for piece in _index_pieces(content):
         for chunk in _chunk(piece):
             if 2 <= len(chunk) and chunk not in out:
                 out.append(chunk)
@@ -155,7 +175,7 @@ def segments(query: str) -> list[str]:
     if not query:
         return []
     out: list[str] = []
-    for piece in _pieces(query):
+    for piece in _index_pieces(query):
         if len(piece) < 2:
             continue
         if piece in _EN_STOP:

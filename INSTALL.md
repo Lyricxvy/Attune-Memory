@@ -8,7 +8,7 @@
 
 | 需要 | 版本 | 说明 |
 | --- | --- | --- |
-| Python | ≥ 3.10（开发用 3.11） | 引擎只用标准库：`sqlite3` / `json` / `hashlib` / `subprocess` |
+| Python | ≥ 3.11 | 默认引擎用 Python 标准库和 SQLite，独立 MCP 的可选组件见[引擎指南](engine/README.md#quickstart) |
 | Node.js | ≥ 22.19 | 插件是 ESM，且用了 `node:test`；DSH 内置的 Electron 运行时也满足 |
 | DeepSeek Harness | 0.2.x（取证基准 0.2.2-rc.1） | 插件依赖的公开 API 见 `docs/DESIGN.md` 第 8 节 |
 

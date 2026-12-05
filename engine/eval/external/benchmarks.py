@@ -37,6 +37,15 @@ class Shard:
     cases: list[Case]
 
 
+def candidate_fingerprint(shards: list[Shard]) -> str:
+    digest = hashlib.sha256()
+    for shard in shards:
+        for case in shard.cases:
+            digest.update(json.dumps([case.case_id, case.unit_ids], ensure_ascii=False).encode())
+            digest.update(b"\n")
+    return digest.hexdigest()
+
+
 # ------------------------------------------------------------------ 子集选择
 def select_subset(items: list, n: int | None, key, category, seed: int = DEFAULT_SEED) -> list:
     """确定性分层抽样：每类轮转取，类内按 (sha256(seed+key)) 排序。"""
@@ -83,7 +92,7 @@ def sha256_file(path: str, *, limit_bytes: int | None = None) -> str:
 # ------------------------------------------------------------------ LongMemEval
 def _lme_units(q: dict) -> list[Unit]:
     units: list[Unit] = []
-    for sid, sess, date in zip(q["haystack_session_ids"], q["haystack_sessions"], q["haystack_dates"]):
+    for sid, sess, date in zip(q["haystack_session_ids"], q["haystack_sessions"], q["haystack_dates"], strict=True):
         lines = []
         for turn in sess:
             role = turn.get("role", "user")
@@ -133,10 +142,11 @@ def longmemeval_shards(path: str, n: int | None = None, seed: int = DEFAULT_SEED
         case = Case(
             case_id=q["question_id"],
             query=q["question"],
-            gold=list(q.get("answer_session_ids") or []),
+            gold=list(dict.fromkeys(q.get("answer_session_ids") or [])),
             category=q["question_type"],
             unit_ids=[u.unit_id for u in units],
-            meta={"question_date": q.get("question_date"), "n_sessions": len(units)},
+            meta={"question_date": q.get("question_date"), "n_sessions": len(units),
+                  "abstention": q["question_id"].endswith("_abs")},
         )
         shards.append(Shard(shard_id=q["question_id"], units=units, cases=[case]))
     return shards
@@ -161,14 +171,6 @@ def _locomo_turn_units(conv: dict) -> list[Unit]:
     return units
 
 
-def _locomo_numeric(conv: dict) -> list[Unit]:
-    for key in ("session_1", "session_2"):
-        val = conv.get(key)
-        if isinstance(val, list) and val:
-            return val
-    return []
-
-
 def locomo_shards(path: str, n: int | None = None, seed: int = DEFAULT_SEED) -> list[Shard]:
     with open(path, encoding="utf-8") as fh:
         data = json.load(fh)
@@ -179,7 +181,7 @@ def locomo_shards(path: str, n: int | None = None, seed: int = DEFAULT_SEED) -> 
         known = {u.unit_id for u in units}
         cases: list[Case] = []
         for i, qa in enumerate(conv.get("qa") or []):
-            gold = [e for e in (qa.get("evidence") or []) if e in known]
+            gold = list(dict.fromkeys(e.strip() for e in (qa.get("evidence") or []) if e.strip()))
             cases.append(Case(
                 case_id=f"{conv.get('sample_id','conv')}#{i}",
                 query=qa.get("question", ""),
@@ -197,6 +199,8 @@ def load_cases(bench: str, path: str, n: int | None = None, seed: int = DEFAULT_
                haystack: int | None = None) -> list[Case]:
     if bench == "longmemeval":
         shards = longmemeval_shards(path, n=n, seed=seed, haystack=haystack)
-    else:
+    elif bench == "locomo":
         shards = locomo_shards(path, n=n, seed=seed)
+    else:
+        raise ValueError(f"未知评测数据集：{bench}")
     return [c for s in shards for c in s.cases]

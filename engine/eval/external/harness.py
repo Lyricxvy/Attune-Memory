@@ -34,11 +34,11 @@ class RpcError(RuntimeError):
 class Engine:
     """一个常驻 RPC 子进程 + 一个全新数据库。一个 case 一个库，互不串味。"""
 
-    def __init__(self, db_path: str) -> None:
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    def __init__(self, db_path: str, *, engine_dir: str = ENGINE_DIR) -> None:
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "attune_memory.rpc", db_path],
-            cwd=ENGINE_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cwd=engine_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1, env=env,
         )
         self._next = 0
@@ -54,6 +54,8 @@ class Engine:
             err = self.proc.stderr.read() if self.proc.stderr else ""
             raise RpcError("引擎没有响应（op=%s）：%s" % (op, err[:400]))
         resp = json.loads(line)
+        if resp.get("id") != self._next:
+            raise RpcError(f"引擎响应 ID 与请求单元不一致（op={op}）")
         if not resp.get("ok"):
             raise RpcError(str(resp.get("error")))
         return resp.get("result")
@@ -63,8 +65,13 @@ class Engine:
             if self.proc.stdin:
                 self.proc.stdin.close()
             self.proc.wait(timeout=5)
-        except Exception:  # noqa: BLE001
+        except (OSError, subprocess.TimeoutExpired):
             self.proc.kill()
+            self.proc.wait()
+        finally:
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if stream and not stream.closed:
+                    stream.close()
 
 
 @dataclass
@@ -104,16 +111,13 @@ class IngestStats:
     added: int = 0
     ignored: int = 0
     touched: int = 0
+    updated: int = 0
+    superseded: int = 0
     failed: int = 0
     dropped_units: int = 0       # 整段语料一个块都没进去
 
     def as_dict(self) -> dict:
-        return {
-            "units": self.units, "chunks": self.chunks, "added": self.added,
-            "ignored": self.ignored, "touched": self.touched, "failed": self.failed,
-            "dropped_units": self.dropped_units,
-            "ingest_ok_rate": round(self.added / self.chunks, 4) if self.chunks else 0.0,
-        }
+        return dict(vars(self), added_rate=round(self.added / self.chunks, 4) if self.chunks else 0.0)
 
 
 _STOP = {"the","a","an","is","are","was","were","to","of","and","or","in","on","for","with","what","how","why","do","does","did","i","you","it","that","this","my","me","we","us","can","should","would","please","at","be","been","have","has","had","not","but","so","if","then","there","their","he","she","they","them","his","her","from","by","as","about","just","really","very","also"}
@@ -181,8 +185,16 @@ def ingest(engine: Engine, units: Iterable[Unit], *, ledger_path: str | None = N
                     mem = dec.get("memory") or {}
                     mid = mem.get("id")
                     stats.touched += 1
+                    if mid and ledger.get(mid) == unit.unit_id:
+                        got += 1
+                elif action in {"update", "supersede"}:
+                    if action == "update":
+                        stats.updated += 1
+                    else:
+                        stats.superseded += 1
+                    mid = (dec.get("memory") or {}).get("id")
                     if mid:
-                        ledger.setdefault(mid, unit.unit_id)
+                        ledger[mid] = unit.unit_id
                         got += 1
                 else:
                     stats.ignored += 1

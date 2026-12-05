@@ -1,0 +1,29 @@
+services:
+  memory:
+    build:
+      context: .
+      args:
+        ATTUNE_EXTRAS: ${ATTUNE_DOCKER_EXTRAS:-http,dotenv}
+    environment:
+      ATTUNE_DB_PATH: /data/memory.db
+      ATTUNE_MCP_TRANSPORT: http
+      ATTUNE_HTTP_BIND: 0.0.0.0
+      ATTUNE_HTTP_PORT: 8765
+      ATTUNE_HTTP_TOKEN_FILE: /data/mcp-token
+      ATTUNE_LOG_LEVEL: ${ATTUNE_LOG_LEVEL:-INFO}
+      ATTUNE_SEARCH_LIMIT: ${ATTUNE_SEARCH_LIMIT:-5}
+      ATTUNE_EMBEDDING_PROVIDER: ${ATTUNE_EMBEDDING_PROVIDER:-off}
+      ATTUNE_EMBEDDING_MODEL: ${ATTUNE_EMBEDDING_MODEL:-}
+      ATTUNE_EMBEDDING_URL: ${ATTUNE_EMBEDDING_URL:-}
+      ATTUNE_BACKEND_TIMEOUT: ${ATTUNE_BACKEND_TIMEOUT:-10}
+      ATTUNE_VECTOR_STORE: ${ATTUNE_VECTOR_STORE:-sqlite}
+      ATTUNE_VECTOR_URL: ${ATTUNE_VECTOR_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ATTUNE_VECTOR_TOKEN: ${ATTUNE_VECTOR_TOKEN:-}
+    command: ["sh", "-ec", "attune-setup --ensure-http-token && exec attune-mcp"]
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - memory-data:/data
+volumes:
+  memory-data:

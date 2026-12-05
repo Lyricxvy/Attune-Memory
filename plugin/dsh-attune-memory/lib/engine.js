@@ -23,6 +23,7 @@ import { createInterface } from 'node:readline'
 const WRITE_OPS = new Set(['add', 'update', 'supersede', 'merge', 'forget', 'purge', 'restore', 'archive', 'delete', 'tick'])
 /** 可以安全重试的错误：请求可能根本没被处理，或者进程已经死了。 */
 const RETRYABLE = new Set(['TIMEOUT', 'ENGINE_DEAD'])
+const CONTRACT_RETRY_DELAY_MS = 1000
 
 export class EngineError extends Error {
   constructor(message, { code = 'ENGINE_ERROR', detail } = {}) {
@@ -51,8 +52,9 @@ export class EngineClient {
   #closed = false
   // 契约自检状态：pending 未跑 | ok 一致 | mismatch 不一致 | unavailable 自检跑不起来（都是写操作禁用）
   #contract = 'pending'
-  #contractPromise = null
+  #contractRetry = null
   #contractDetail = ''
+  #capabilities = Object.freeze({})
   #writeOps = new Set(WRITE_OPS)
 
   constructor({ python = 'python', engineDir, engineModule = 'attune_memory.rpc', dbPath, timeoutMs = 5000, log, debug = false, writeOps }) {
@@ -88,6 +90,10 @@ export class EngineClient {
       await this.#ensureContract()
       // 契约没对齐（或压根拿不到）时只禁写：读失败顶多少记一条，写错会污染记忆库。
       if (write && this.#contract !== 'ok') {
+        if (this.#contractRetry) {
+          throw new EngineError(`引擎契约暂时无法校验（${this.#contractDetail}）；本次写入未发送`,
+            { code: this.#contractRetry.code })
+        }
         const why = this.#contract === 'mismatch'
           ? `引擎契约与插件白名单不一致：${this.#contractDetail}`
           : `引擎不支持 describe，无法校验写操作契约（${this.#contractDetail || '自检未完成'}）`
@@ -110,16 +116,22 @@ export class EngineClient {
    * 为什么是"写操作"而不是"全部 op"：读操作多一个少一个最多是功能缺失，
    * 写操作判错却会让同一份数据被写两遍或写不进去 —— 这是必须 fail-closed 的那一半。
    */
-  #ensureContract() {
-    if (this.#contract !== 'pending') return Promise.resolve()
-    this.#contractPromise ??= this.#runContractCheck()
-    return this.#contractPromise
+  async #ensureContract() {
+    // 外层队列已串行化请求。临时失败退避后由下一次调用重探。
+    if (this.#contract === 'pending' || (this.#contractRetry && performance.now() >= this.#contractRetry.after)) {
+      await this.#runContractCheck()
+    }
   }
 
   async #runContractCheck() {
+    this.#contractRetry = null
     try {
       const rows = await this.#request('describe', {})
       const engineOps = new Set(rows.filter((row) => row?.writes).map((row) => row.op))
+      const operations = rows.filter((row) => typeof row?.op === 'string' && Array.isArray(row.params))
+      this.#capabilities = Object.freeze(Object.fromEntries(operations.map((row) => [
+        row.op, Object.freeze({ params: Object.freeze([...row.params]), layer: row.layer }),
+      ])))
       const onlyLocal = [...this.#writeOps].filter((op) => !engineOps.has(op)).sort()
       const onlyEngine = [...engineOps].filter((op) => !this.#writeOps.has(op)).sort()
       if (onlyLocal.length || onlyEngine.length) {
@@ -131,12 +143,15 @@ export class EngineClient {
       // 以引擎为准：从此不再看本地常量。
       this.#writeOps = engineOps
       this.#contract = 'ok'
+      this.#contractDetail = ''
     } catch (error) {
-      // describe 不可用 = 引擎与插件版本不匹配（v0.2.0 起引擎必然实现 describe）。
-      // 这里**不能**退回本地名单：那等于"校验失败就用未经校验的假设继续写"，
-      // 正是评审指出的绕过路径。改为契约不可用 → 写操作 fail-closed，读照常。
       this.#contract = 'unavailable'
       this.#contractDetail = `${error?.code ?? 'UNKNOWN'}: ${message(error)}`
+      if (RETRYABLE.has(error?.code)) {
+        this.#contractRetry = { code: error.code, after: performance.now() + CONTRACT_RETRY_DELAY_MS }
+        this.#log?.warn?.(`dsh-attune-memory 契约暂时无法校验（${this.#contractDetail}）；后续请求将重新探测`)
+        return
+      }
       this.#log?.error?.(
         `dsh-attune-memory 契约自检失败（${this.#contractDetail}）；`
         + '写操作已禁用，读操作不受影响。请确认插件与引擎是同一版本（引擎需实现 describe）。',
@@ -147,6 +162,10 @@ export class EngineClient {
   /** 自检状态，测试与 memory_probe 用。 */
   get contract() {
     return { state: this.#contract, detail: this.#contractDetail, writeOps: [...this.#writeOps].sort() }
+  }
+
+  get capabilities() {
+    return this.#capabilities
   }
 
   async #withRetry(op, args, attempts, write) {

@@ -12,12 +12,12 @@ from typing import Any, Iterable
 from . import const
 from .db import connect, init_schema
 from .explain import explain as _explain
-from .read import read_for_context as _read_for_context
+from .read import READ_LOG_KEEP, read_for_context as _read_for_context
 from .search import find_similar as _find_similar
 from .search import search as _search
 from .store import InvariantError, Store
-from .util import now_iso
-from .write import Candidate, Decision, consider, forget, merge as _merge
+from .util import days_between, now_iso
+from .write import Candidate, CandidateError, Decision, consider, forget, merge as _merge
 from .write import purge as _purge
 from .write import preview as _preview
 from .write import update as _update
@@ -26,8 +26,13 @@ from .write import update as _update
 class Memory:
     def __init__(self, path: str = ":memory:", *, user_id: str = "default"):
         self.conn = connect(path)
-        init_schema(self.conn)
-        self.store = Store(self.conn)
+        try:
+            init_schema(self.conn)
+            self.store = Store(self.conn)
+            self.store.ensure_gram_df()
+        except BaseException:
+            self.conn.close()
+            raise
         self.user_id = user_id
 
     # ------------------------------------------------------------ 生命周期
@@ -44,7 +49,7 @@ class Memory:
     # ------------------------------------------------------------ 写
 
     def add(self, content: str, type: str, subtype: str, **kwargs: Any) -> dict:  # noqa: A002
-        """走完整写入管线。返回 ``Decision.as_dict()``（action 可能是 add/touch/supersede/ignore）。"""
+        """走完整写入管线。返回 ``Decision.as_dict()``（action 可能是 add/touch/update/supersede/ignore）。"""
         kwargs.setdefault("user_id", self.user_id)
         cand = Candidate(content=content, type=type, subtype=subtype, **kwargs)
         decision = consider(self.store, cand)
@@ -52,24 +57,26 @@ class Memory:
 
     def preview(self, content: str, type: str, subtype: str, **kwargs: Any) -> dict:
         """只算不写：这条候选会被怎么处理（W2 的候选阶段）。"""
-        cand = Candidate(content=content, type=type, subtype=subtype, user_id=self.user_id, **kwargs)
+        kwargs.setdefault("user_id", self.user_id)
+        cand = Candidate(content=content, type=type, subtype=subtype, **kwargs)
         return _preview(self.store, cand)
 
-    def update(self, memory_id: str, **fields: Any) -> dict:
+    def update(self, memory_id: str, *, origin: str = "local", **fields: Any) -> dict:
         reason = fields.pop("reason", "用户/模型修正")
-        return _update(self.store, memory_id, fields, reason=reason)
+        return _update(self.store, memory_id, fields, reason=reason, origin=origin)
 
     def supersede(self, memory_id: str, content: str, **kwargs: Any) -> dict:
         """用一条新事实取代旧条目（冲突是 feature：旧条目留档并标注被谁取代）。"""
         old = self.get(memory_id)
         if old is None:
             raise InvariantError(f"记忆不存在：{memory_id}")
+        previous_policy = old["injection_policy"]
         payload = dict(
             type=old["type"], subtype=old["subtype"],
             subject_type=old["subject_type"], subject_name=old["subject_name"],
             domain_key=old["domain_key"], scope=old["scope"],
             importance=kwargs.pop("importance", old["importance"]),
-            injection_policy=kwargs.pop("injection_policy", old["injection_policy"]),
+            injection_policy=kwargs.pop("injection_policy", "contextual" if previous_policy == "always" else previous_policy),
             confidence=kwargs.pop("confidence", old["confidence"]),
             metadata=kwargs.pop("metadata", old["metadata"]),
             user_id=old["user_id"],
@@ -110,8 +117,13 @@ class Memory:
         return self.store.set_status(memory_id, "active", reason=reason, actor="user",
                                      action="restore", extra=extra)
 
-    def purge(self, memory_id: str, *, reason: str = "物理删除") -> dict:
-        return _purge(self.store, memory_id, reason=reason)
+    def purge(self, memory_id: str, *, reason: str = "物理删除", forget_first: bool = False) -> dict:
+        with self.store.tx():
+            if forget_first:
+                row = self.store.get(memory_id)
+                if row and row["status"] != "deleted":
+                    self.forget(memory_id, reason=reason)
+            return _purge(self.store, memory_id, reason=reason)
 
     # ------------------------------------------------------------ 读
 
@@ -159,7 +171,7 @@ class Memory:
     def list(
         self,
         *,
-        status: str | tuple[str, ...] | None = "active",
+        status: str | list[str] | tuple[str, ...] | None = "active",
         type: str | None = None,  # noqa: A002
         subtype: str | None = None,
         domain_key: str | None = None,
@@ -167,6 +179,12 @@ class Memory:
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict]:
+        """按单个状态或非空状态序列筛选。传 None 查询所有状态。"""
+        if status is not None:
+            statuses = status if isinstance(status, (list, tuple)) else (status,)
+            if not statuses or any(value not in const.STATUSES for value in statuses):
+                raise CandidateError(f"status 必须是以下状态之一或它们组成的非空数组：{', '.join(const.STATUSES)}")
+            status = tuple(dict.fromkeys(statuses))
         rows = self.store.query(
             user_id=self.user_id, status=status, type=type, subtype=subtype,
             domain_key=domain_key, policy=policy, limit=None,
@@ -226,11 +244,14 @@ class Memory:
             for name, delta in (counters or {}).items():
                 self.store.counter_bump(str(name), int(delta))
             if observation:
+                kind = str(observation.get("kind") or "note")
                 self.store.observe(
-                    str(observation.get("kind") or "note"),
+                    kind,
                     observation.get("subject"),
                     observation.get("detail"),
                 )
+                if kind == "read":
+                    self.store.trim_observations("read", keep=READ_LOG_KEEP)
             marked = self._mark_injected_in_tx(injected_ids or [])
         return {"counters": self.store.counters(), "marked": marked}
 
@@ -291,17 +312,22 @@ class Memory:
         funnel = {
             "candidate": int(counters.get("candidates_total") or 0),
             "generated": int(counters.get("op_add") or 0) + int(counters.get("op_touch") or 0),
-            "rendered": int(counters.get("inject_items") or 0),
-            "delivered": int(counters.get("inject_expected") or 0),
-            "visible": int(counters.get("inject_visible") or 0),
-            "used": int(counters.get("used") or 0),
+            "rendered": counters.get("context_rendered_items"),
+            "delivered": counters.get("provider_delivered_items"),
+            "visible": counters.get("provider_visible_items"),
+            "used": counters.get("used"),
         }
         return {
-            "schema": "attune-memory.metrics/v1",
+            "schema": "attune-memory.metrics/v2",
             "version": __version__,
             "started_at": started_at,
             "coverage": coverage,
             "funnel": funnel,
+            "host_observations": {
+                "assembled_items": counters.get("context_assembled_items"),
+                "retained_blocks": counters.get("context_retained_blocks"),
+                "stable_cache_delivery": None,
+            },
             "counters": counters,
             "observations": self.store.observations(limit=limit),
             "memories": stats,
@@ -444,29 +470,25 @@ class Memory:
         return report
 
     def tick(self, *, now: str | None = None) -> dict:
-        """惰性维护（P6 §5）：只做两条绝对安全的自动转换，绝不自动删/合并/降权。"""
+        """原子执行状态归档和诊断数据保留期限。"""
         now = now or now_iso()
         archived: list[str] = []
-        # state 过期 7 天后归档（给"刚过期但还在讨论"留出余量）
-        for m in self.store.query(user_id=self.user_id, status="active", type="state"):
-            if not m.get("valid_until"):
-                continue
-            from .util import days_between
-
-            if days_between(m["valid_until"], now) >= 7:
-                self.store.set_status(m["id"], "archived",
-                                      reason="状态已过期 7 天", actor="system", action="archive")
-                archived.append(m["id"])
-        # superseded 满 180 天归档
-        for m in self.store.query(user_id=self.user_id, status="superseded"):
-            from .util import days_between
-
-            if m.get("valid_until") and days_between(m["valid_until"], now) >= 180:
-                self.store.set_status(m["id"], "archived",
-                                      reason="被取代满 180 天", actor="system", action="archive")
-                archived.append(m["id"])
-        self.store.meta_set("last_maintenance_at", now)
-        return {"archived": archived, "at": now}
+        with self.store.tx():
+            for status, memory_type, days, reason in (
+                ("active", "state", 7, "状态已过期 7 天"),
+                ("superseded", None, 180, "被取代满 180 天"),
+            ):
+                rows = self.store.query(user_id=self.user_id, status=status, type=memory_type)
+                for row in rows:
+                    if row.get("valid_until") and days_between(row["valid_until"], now) >= days:
+                        self.store.set_status(row["id"], "archived", reason=reason,
+                                              actor="system", action="archive")
+                        archived.append(row["id"])
+            requests = self.store.request_gc(now=now)
+            discards = self.store.expire_observations("discarded", keep_days=14, now=now)
+            self.store.meta_set("last_maintenance_at", now)
+        return {"archived": archived, "expired_requests": requests,
+                "expired_discarded": discards, "at": now}
 
 
 __all__ = ["Memory", "Candidate", "Decision", "const"]

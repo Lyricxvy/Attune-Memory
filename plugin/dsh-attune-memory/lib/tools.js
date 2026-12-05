@@ -14,6 +14,13 @@ const OUTPUT = {
   schema: { type: 'string' },
   render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : String(value) }],
 }
+const MODEL_POLICIES = ['contextual', 'on_demand', 'never']
+
+function checkModelPolicy(value) {
+  if (value !== undefined && !MODEL_POLICIES.includes(value)) {
+    throw new Error('常驻注入需在管理页确认')
+  }
+}
 
 function text(value) {
   return typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 2)
@@ -78,17 +85,41 @@ function formatDecision(decision) {
   return `${decision.action}${id}\n理由：${decision.reason ?? '-'}${related}${suggestion}`
 }
 
+function relatedId(row) {
+  const id = typeof row === 'string' ? row : row?.id
+  return typeof id === 'string' && id ? id : undefined
+}
+
 /**
  * @param {import('./engine.js').EngineClient} engine
  * @param {{onWrite?: () => void, domainFor?: (text: string) => string | null}} hooks
  */
 export function buildTools(engine, hooks = {}) {
-  const afterWrite = () => {
+  const afterWrite = (turn) => {
     try {
-      hooks.onWrite?.()
+      hooks.onWrite?.(turn)
     } catch {
       /* 刷新失败不影响写入结果 */
     }
+  }
+
+  const prepareCandidate = (args, execution) => {
+    const payload = { ...args }
+    checkModelPolicy(payload.injection_policy)
+    const taskKey = typeof payload.task_key === 'string' && payload.task_key ? payload.task_key : hooks.taskKey?.(execution)
+    delete payload.task_key
+    payload.metadata = { ...(payload.metadata ?? {}), operation_origin: 'model_tool' }
+    if (!payload.domain_key && args.type === 'domain') {
+      const guessed = hooks.domainFor?.(String(args.content ?? ''))
+      if (guessed) payload.domain_key = guessed
+    }
+    if (payload.scope === 'task') {
+      // 引擎不变式要求 task_key 必填；插件在这里补上"当前会话"这个默认键，
+      // 免得模型每次写任务状态都得自己编一个键。
+      if (!taskKey) throw new Error('scope=task 需要 task_key，而当前会话无法确定（没有活跃会话）')
+      payload.metadata = { ...(payload.metadata ?? {}), task_key: taskKey }
+    }
+    return payload
   }
 
   const remember = {
@@ -126,8 +157,8 @@ export function buildTools(engine, hooks = {}) {
         },
         injection_policy: {
           type: 'string',
-          enum: ['always', 'contextual', 'on_demand', 'never'],
-          description: 'always 只给极少数跨任务稳定的偏好；重要不等于每轮都要注入。',
+          enum: MODEL_POLICIES,
+          description: '按话题自动注入、按需检索或禁止注入。常驻资格由管理页确认。',
         },
         confidence: { type: 'number', description: '0-1，你有多确定。用户明说的 0.9+，推断的不超过 0.7。' },
         keywords: { type: 'array', items: { type: 'string' }, description: '检索用的关键词，2-6 个。' },
@@ -152,23 +183,13 @@ export function buildTools(engine, hooks = {}) {
       },
     },
     output: OUTPUT,
-    async execute(args) {
+    async execute(args, execution) {
       try {
-        const payload = { ...args }
-        const taskKey = typeof payload.task_key === 'string' && payload.task_key ? payload.task_key : hooks.taskKey?.()
-        delete payload.task_key
-        if (!payload.domain_key && args.type === 'domain') {
-          const guessed = hooks.domainFor?.(String(args.content ?? ''))
-          if (guessed) payload.domain_key = guessed
-        }
-        if (payload.scope === 'task') {
-          // 引擎不变式要求 task_key 必填；插件在这里补上"当前会话"这个默认键，
-          // 免得模型每次写任务状态都得自己编一个键。
-          if (!taskKey) throw new Error('scope=task 需要 task_key，而当前会话无法确定（没有活跃会话）')
-          payload.metadata = { ...(payload.metadata ?? {}), task_key: taskKey }
-        }
+        const turn = hooks.toolTurn?.(execution)
+        const payload = prepareCandidate(args, execution)
+        if (turn) payload.source_conversation_id = turn.sessionId
         const decision = await engine.call('add', payload)
-        afterWrite()
+        if (['add', 'touch', 'update', 'supersede'].includes(decision?.action)) afterWrite(turn)
         return ok(formatDecision(decision))
       } catch (error) {
         return writeFailure(error)
@@ -180,31 +201,14 @@ export function buildTools(engine, hooks = {}) {
   const preview = {
     name: 'memory_preview',
     description:
-      '只算不写：先问一句"这条如果我记下去会被怎么处理"（新增/去重/取代/忽略、和哪条冲突）。'
+      '只算不写：先问一句"这条如果我记下去会被怎么处理"（新增/去重/措辞修正/取代/忽略、和哪条冲突）。'
       + '拿不准该不该记、或者担心覆盖掉旧记忆时用它，确认后再调 memory_remember。',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['content', 'type', 'subtype'],
-      properties: {
-        content: { type: 'string', description: '打算写进去的那句话。' },
-        type: { type: 'string', enum: ['profile', 'domain', 'state', 'episodic'] },
-        subtype: { type: 'string' },
-        subject_type: { type: 'string', enum: ['user', 'person', 'project', 'org', 'other'] },
-        subject_name: { type: 'string' },
-        domain_key: { type: 'string' },
-        scope: { type: 'string', enum: ['global', 'domain', 'task'] },
-        importance: { type: 'string', enum: ['key', 'important', 'normal', 'low'] },
-        injection_policy: { type: 'string', enum: ['always', 'contextual', 'on_demand', 'never'] },
-        confidence: { type: 'number' },
-        keywords: { type: 'array', items: { type: 'string' }, description: '检索用的关键词，2-6 个。' },
-      },
-    },
+    parameters: remember.parameters,
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
     isConcurrencySafe: () => true,
-    async execute(args) {
+    async execute(args, execution) {
       try {
-        const out = await engine.call('preview', limits(args))
+        const out = await engine.call('preview', prepareCandidate(args, execution))
         const dup = (out.duplicates ?? []).map((d) => d.memory?.id).filter(Boolean)
         const conf = (out.conflicts ?? []).map((d) => d.memory?.id).filter(Boolean)
         const lines = [`会怎么处理：${out.would}（${out.reason}）`]
@@ -213,7 +217,7 @@ export function buildTools(engine, hooks = {}) {
         lines.push('（这是预览，什么都没有写入）')
         return lines.join('\n')
       } catch (error) {
-        return readFailure(error)
+        return failure(error)
       }
     },
   }
@@ -234,9 +238,10 @@ export function buildTools(engine, hooks = {}) {
       },
     },
     output: OUTPUT,
-    async execute(args) {
+    async execute(args, execution) {
       try {
-        const rows = await engine.call('search', limits(args))
+        const taskKey = hooks.taskKey?.(execution)
+        const rows = await engine.call('search', { ...limits(args), ...(taskKey ? { task_key: taskKey } : {}) })
         return formatRows(rows)
       } catch (error) {
         return failure(error)
@@ -259,7 +264,7 @@ export function buildTools(engine, hooks = {}) {
         content: { type: 'string' },
         confidence: { type: 'number' },
         importance: { type: 'string', enum: ['key', 'important', 'normal', 'low'] },
-        injection_policy: { type: 'string', enum: ['always', 'contextual', 'on_demand', 'never'] },
+        injection_policy: { type: 'string', enum: MODEL_POLICIES },
         keywords: { type: 'array', items: { type: 'string' } },
         reason: { type: 'string', description: '为什么改，写给人看的一句话。' },
       },
@@ -268,7 +273,14 @@ export function buildTools(engine, hooks = {}) {
     async execute(args) {
       try {
         const { id, reason, ...fields } = args
-        const row = await engine.call('update', { id, fields, ...(reason ? { reason } : {}) })
+        checkModelPolicy(fields.injection_policy)
+        const supportsOrigin = engine.capabilities?.update?.params.includes('origin')
+        if (!supportsOrigin && fields.content !== undefined && fields.injection_policy === undefined) {
+          const current = await engine.call('get', { id })
+          if (current?.injection_policy === 'always') fields.injection_policy = 'contextual'
+        }
+        const row = await engine.call('update', { id, fields, ...(supportsOrigin ? { origin: 'model' } : {}),
+          ...(reason ? { reason } : {}) })
         afterWrite()
         return ok(`已修正 id=${id}\n${formatRows([row])}`)
       } catch (error) {
@@ -293,7 +305,7 @@ export function buildTools(engine, hooks = {}) {
         reason: { type: 'string' },
         confidence: { type: 'number' },
         importance: { type: 'string', enum: ['key', 'important', 'normal', 'low'] },
-        injection_policy: { type: 'string', enum: ['always', 'contextual', 'on_demand', 'never'] },
+        injection_policy: { type: 'string', enum: MODEL_POLICIES },
         keywords: { type: 'array', items: { type: 'string' } },
       },
     },
@@ -301,6 +313,7 @@ export function buildTools(engine, hooks = {}) {
     async execute(args) {
       try {
         const { id, ...rest } = args
+        checkModelPolicy(rest.injection_policy)
         const decision = await engine.call('supersede', { id, ...rest })
         afterWrite()
         return ok(formatDecision(decision))
@@ -331,9 +344,9 @@ export function buildTools(engine, hooks = {}) {
     output: OUTPUT,
     async execute(args) {
       try {
-        const decision = await engine.call('merge', args)
+        const merged = await engine.call('merge', args)
         afterWrite()
-        return ok(formatDecision(decision))
+        return ok(formatDecision({ action: 'merge', memory: merged, reason: args.reason ?? '合并重复事实' }))
       } catch (error) {
         return writeFailure(error)
       }
@@ -435,9 +448,12 @@ export function buildTools(engine, hooks = {}) {
           lines.push(`旧版本：${info.versions.length} 条（内容变更历史）`)
         }
         const related = info.related ?? {}
-        if (related.superseded_by) lines.push(`已被取代为：${related.superseded_by}`)
-        if (Array.isArray(related.supersedes) && related.supersedes.length > 0) lines.push(`取代了：${related.supersedes.join(', ')}`)
-        if (Array.isArray(related.merged_from) && related.merged_from.length > 0) lines.push(`合并自：${related.merged_from.join(', ')}`)
+        const replacement = relatedId(related.superseded_by)
+        if (replacement) lines.push(`已被取代为：${replacement}`)
+        for (const [label, rows] of [['取代了', related.supersedes], ['合并自', related.merged_from]]) {
+          const ids = Array.isArray(rows) ? rows.map(relatedId).filter(Boolean) : []
+          if (ids.length) lines.push(`${label}：${ids.join(', ')}`)
+        }
         return lines.join('\n')
       } catch (error) {
         return failure(error)
@@ -458,10 +474,10 @@ export function buildTools(engine, hooks = {}) {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: String(value) }],
     },
-    execute: async () => {
+    execute: async (_args, execution) => {
       try {
         const metrics = await engine.call('metrics', { limit: 10 })
-        const local = hooks.probe?.() ?? {}
+        const local = hooks.probe?.(execution) ?? {}
         const counters = metrics?.counters ?? {}
         const lines = []
         lines.push(`记忆库里：${metrics?.memories?.total ?? '?'} 条（${JSON.stringify(metrics?.memories?.by_status ?? {})}）`)
@@ -473,10 +489,13 @@ export function buildTools(engine, hooks = {}) {
             : '**写操作已禁用**（读不受影响）：契约校验没通过，升级插件/引擎时请一起换'
           lines.push(`引擎契约：${contract.state}${contract.detail ? `（${contract.detail}）` : ''} — ${note}`)
         }
-        const expected = counters.inject_expected ?? 0
-        const visible = counters.inject_visible ?? 0
+        const assembled = metrics?.host_observations?.assembled_items ?? '未观测'
+        const retained = metrics?.host_observations?.retained_blocks ?? '未观测'
+        const delivered = metrics?.funnel?.delivered ?? '未观测'
+        const used = metrics?.funnel?.used ?? '未观测'
         const faded = (counters.inject_faded_compaction ?? 0) + (counters.inject_faded_unexplained ?? 0)
-        lines.push(`注入记账：期望 ${expected}｜下一轮仍可见 ${visible}｜已消失 ${faded}（压缩 ${counters.inject_faded_compaction ?? 0} / 原因不明 ${counters.inject_faded_unexplained ?? 0}）`)
+        lines.push(`上下文组装 ${assembled} 条｜下轮仍保留 ${retained} 块｜模型送达 ${delivered}｜实际使用 ${used}`)
+        if (faded) lines.push(`历史中已消失 ${faded} 块（压缩 ${counters.inject_faded_compaction ?? 0} / 原因不明 ${counters.inject_faded_unexplained ?? 0}）`)
         const lastSessions = Array.isArray(local.sessions) ? local.sessions : []
         for (const item of lastSessions.slice(0, 3)) {
           lines.push(`会话 ${String(item.sessionId).slice(0, 12)}… 上一轮第 ${item.turn} 轮注入 ${item.ids?.length ?? 0} 条（injectId=${String(item.injectId).slice(0, 8)}…）`)

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "attune-memory"
+dynamic = ["version"]
+description = "Local memory engine and MCP service"
+requires-python = ">=3.11"
+
+[project.optional-dependencies]
+dotenv = ["python-dotenv>=1.1,<2"]
+http = ["mcp>=1.23,<2"]
+chroma = ["chromadb>=1.0,<2"]
+milvus = ["pymilvus>=2.6,<3"]
+
+[project.scripts]
+attune-mcp = "attune_memory.mcp:main"
+attune-memctl = "attune_memory.memctl:main"
+attune-setup = "attune_memory.bootstrap:main"
+
+[tool.setuptools.packages.find]
+include = ["attune_memory*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "attune_memory.__version__"}

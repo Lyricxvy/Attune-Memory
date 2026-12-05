@@ -8,6 +8,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+from .store import transaction
+
 SCHEMA_VERSION = "5"
 
 DDL_MEMORIES = """
@@ -156,9 +158,9 @@ def connect(path: str | Path = ":memory:") -> sqlite3.Connection:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), isolation_level=None)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -168,34 +170,18 @@ def init_schema(conn: sqlite3.Connection) -> None:
     顺序很重要：老库先 CREATE TABLE IF NOT EXISTS（无副作用），再 ensure_columns
     把新列补上，最后才建索引——idx_event 依赖 temporal_kind/event_date。
     """
-    conn.executescript(
-        "BEGIN IMMEDIATE;\n"
-        + DDL_MEMORIES
-        + ";\n"
-        + DDL_CHANGE
-        + ";\n"
-        + DDL_META
-        + ";\n"
-        + DDL_COUNTER
-        + ";\n"
-        + DDL_OBSERVATION
-        + ";\n"
-        + DDL_REQUEST
-        + ";\n"
-        + DDL_GRAM
-        + ";\n"
-        + DDL_GRAM_DF
-        + ";\n"
-        + "COMMIT;"
-    )
-    ensure_columns(conn)
-    conn.executescript(
-        "BEGIN IMMEDIATE;\n"
-        + ";\n".join(DDL_INDEXES)
-        + ";\n"
-        + f"INSERT OR REPLACE INTO memory_meta(k, v) VALUES ('schema_version', '{SCHEMA_VERSION}');\n"
-        + "COMMIT;"
-    )
+    with transaction(conn):
+        for ddl in (DDL_MEMORIES, DDL_CHANGE, DDL_META, DDL_COUNTER, DDL_OBSERVATION,
+                    DDL_REQUEST, DDL_GRAM, DDL_GRAM_DF):
+            conn.execute(ddl)
+        ensure_columns(conn)
+        for ddl in DDL_INDEXES:
+            conn.execute(ddl)
+        conn.execute(
+            "INSERT INTO memory_meta(k, v) VALUES ('schema_version', ?)"
+            " ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE v<>excluded.v",
+            (SCHEMA_VERSION,),
+        )
 
 
 def migrate_data(conn: sqlite3.Connection) -> dict[str, int]:
@@ -205,17 +191,16 @@ def migrate_data(conn: sqlite3.Connection) -> dict[str, int]:
     旧数据里无法区分"当时记错了"与"后来事实变了"，把它们标 corrected 会让 as-of 查询
     凭空少掉一段真实历史；标 superseded 至少还留在时间轴里可查。
     """
-    added = ensure_columns(conn)
-    cur = conn.execute(
-        "UPDATE memories SET temporal_kind='current'"
-        " WHERE temporal_kind IS NULL OR temporal_kind=''"
-    )
-    filled_kind = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-    cur = conn.execute(
-        "UPDATE memories SET invalidation='superseded'"
-        " WHERE status='superseded' AND invalidation IS NULL"
-    )
-    filled_invalidation = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    with transaction(conn):
+        added = ensure_columns(conn)
+        filled_kind = conn.execute(
+            "UPDATE memories SET temporal_kind='current'"
+            " WHERE temporal_kind IS NULL OR temporal_kind=''"
+        ).rowcount
+        filled_invalidation = conn.execute(
+            "UPDATE memories SET invalidation='superseded'"
+            " WHERE status='superseded' AND invalidation IS NULL"
+        ).rowcount
     return {
         "added_columns": len(added),
         "filled_temporal_kind": filled_kind,

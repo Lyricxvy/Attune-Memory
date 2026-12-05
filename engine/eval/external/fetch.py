@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import urllib.request
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(HERE, "registry.json")
@@ -22,8 +23,26 @@ def load_registry() -> dict:
         return json.load(fh)
 
 
+def dataset_identity(path: str, bench: str | None = None) -> dict:
+    from .benchmarks import sha256_file
+
+    size = os.path.getsize(path)
+    digest = sha256_file(path)
+    expected = []
+    for name, entry in load_registry()["datasets"].items():
+        if bench and entry.get("bench", "locomo" if name.startswith("locomo") else "longmemeval") != bench:
+            continue
+        expected.append(f"{name}: {entry.get('bytes', '?')} bytes, SHA-256 {entry['sha256']}")
+        if entry["sha256"] == digest and entry.get("bytes", size) == size:
+            return {"dataset_id": name, "data_bytes": size, "data_sha256": digest,
+                    "revision": entry.get("revision"), "dataset_url": entry["url"],
+                    "license": entry.get("license"), "official": entry.get("official", False)}
+    raise ValueError(f"数据集未登记或校验失败。实际：{size} bytes, SHA-256 {digest}。"
+                     f"登记值：{'；'.join(expected)}")
+
+
 def download(url: str, dest: str) -> None:
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    Path(dest).resolve().parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "attune-eval/1.0"})
     with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
@@ -53,7 +72,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已存在：{args.dest}")
     else:
         print(f"下载 {args.name} <- {entry['url']}")
-        download(entry["url"], args.dest)
+        temporary = Path(args.dest + ".part")
+        try:
+            download(entry["url"], str(temporary))
+            identity = dataset_identity(str(temporary))
+            if identity["data_sha256"] != entry["sha256"]:
+                raise ValueError("下载内容与所选数据集不一致")
+            temporary.replace(args.dest)
+        except (OSError, ValueError) as exc:
+            temporary.unlink(missing_ok=True)
+            print(str(exc), file=sys.stderr)
+            return 2
 
     from .benchmarks import sha256_file
     got = sha256_file(args.dest)

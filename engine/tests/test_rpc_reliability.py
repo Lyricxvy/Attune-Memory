@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 try:  # 发布树里包名是 attune_memory，源码树里是 memory
     from attune_memory import Memory
@@ -106,6 +107,28 @@ class TestDedupe(unittest.TestCase):
         self.assertEqual(self.mem.request_gc(keep_days=7), 1)
         self.assertEqual(len(self.mem.list(status=None)), 1)
 
+    def test_dedupe_refuses_other_arguments_or_operation(self):
+        base = {"content": "用户习惯图表使用清晰网格", "type": "profile",
+                "subtype": "interaction", "__dedupe": "operation-bound"}
+        self.assertTrue(call(self.mem, "add", **base)["ok"])
+        changed = call(self.mem, "add", **(base | {"content": "用户偏好使用纸质草稿"}))
+        self.assertFalse(changed["ok"])
+        self.assertIn("不同参数", changed["error"])
+        conflict = call(self.mem, "tick", __dedupe="operation-bound")
+        self.assertFalse(conflict["ok"])
+        self.assertIn("另一操作", conflict["error"])
+        self.assertEqual(self.mem.count(), 1)
+
+    def test_cache_failure_rolls_back_fact_and_retry_can_apply_once(self):
+        args = {"content": "用户喜欢简洁图例", "type": "profile", "subtype": "interaction",
+                "__dedupe": "atomic-replay"}
+        with patch.object(self.mem.store, "request_put", side_effect=OSError("test failure")):
+            self.assertFalse(call(self.mem, "add", **args)["ok"])
+        self.assertEqual(self.mem.count(), 0)
+        self.assertTrue(call(self.mem, "add", **args)["ok"])
+        self.assertTrue(call(self.mem, "add", **args)["deduped"])
+        self.assertEqual(self.mem.count(), 1)
+
 
 class TestPipeConcurrency(unittest.TestCase):
     """真的把 8 条中文 add 同时写进同一根管道。"""
@@ -149,6 +172,40 @@ class TestPipeConcurrency(unittest.TestCase):
         finally:
             proc.stdin.close()
             proc.wait(timeout=5)
+
+
+class TestListStatus(unittest.TestCase):
+    def test_list_accepts_single_and_multiple_statuses(self):
+        with Memory() as mem:
+            ids = {}
+            for content, status in (("用户偏好简洁表述", "active"),
+                                    ("用户曾使用纸笔做笔记", "archived"),
+                                    ("用户熟悉多种绘图方法", "deleted")):
+                row = mem.add(content, "domain", "fact", domain_key="example", explicit=True)["memory"]
+                ids[status] = row["id"]
+            mem.archive(ids["archived"])
+            mem.forget(ids["deleted"])
+
+            for args, expected in (({}, {"active"}),
+                                   ({"status": "archived"}, {"archived"}),
+                                   ({"status": ["active", "deleted"]}, {"active", "deleted"}),
+                                   ({"status": None}, set(ids))):
+                with self.subTest(args=args):
+                    reply = call(mem, "list", **args)
+                    self.assertTrue(reply["ok"], reply.get("error"))
+                    self.assertEqual({row["id"] for row in reply["result"]}, {ids[s] for s in expected})
+            self.assertEqual(mem.count(status=("active", "deleted")), 2)
+
+    def test_invalid_list_status_returns_a_field_error(self):
+        with Memory() as mem:
+            for status in ([], ["active", "unknown"], ["active", None], [["active"]], {}, 7, False, "unknown"):
+                with self.subTest(status=status):
+                    reply = call(mem, "list", status=status)
+                    self.assertFalse(reply["ok"])
+                    self.assertIn("status", reply["error"])
+                    self.assertNotIn("traceback", reply)
+            self.assertEqual(call(mem, "list")["result"], [])
+            self.assertEqual(mem.store.counters().get("rpc_errors", 0), 0)
 
 
 if __name__ == "__main__":

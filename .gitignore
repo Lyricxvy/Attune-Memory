@@ -4,6 +4,9 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+*.egg-info/
+build/
+dist/
 
 # 本地记忆库与运行产物
 *.db
@@ -12,6 +15,11 @@ venv/
 *.sqlite
 *.sqlite3
 data/
+.env
+.env.*
+!.env.example
+.ext-dl/
+.ext-runs/
 
 # 验证脚本产物
 .verify/

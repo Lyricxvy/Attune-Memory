@@ -253,7 +253,7 @@ window.__ModuleLoader__.load({
           onChange: (event) => props.onChange(event.currentTarget.value),
           "aria-label": props.label
         },
-        props.options.map(([value, label]) => h("option", { key: value, value }, label))
+        props.options.map(([value, label, disabled]) => h("option", { key: value, value, disabled }, label))
       );
     }
 
@@ -391,6 +391,13 @@ window.__ModuleLoader__.load({
       const versions = explain?.versions ?? [];
       const related = explain?.related ?? {};
       const subtypes = SUBTYPES[row.type] ?? [row.subtype];
+      const canAlways = row.type === "profile" && row.subject_type === "user" && draft.scope === "global"
+        && ["identity", "interaction", "constraint"].includes(draft.subtype);
+      const policies = POLICIES.map(([value, label]) => value === "always" && !canAlways
+        ? [value, "always 当前类型或作用域不可用", true] : [value, label]);
+      const scopes = SCOPES.filter(([value]) => value === "global" || value === row.scope
+        || (value === "domain" && row.domain_key));
+      const blockedPolicy = draft.injection_policy === "always" && !canAlways;
 
       return h(
         "div",
@@ -425,8 +432,8 @@ window.__ModuleLoader__.load({
           "div",
           { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 } },
           h(Field, { label: "重要性（只影响排序）" }, h(Select, { value: draft.importance, options: IMPORTANCES, label: "重要性", onChange: (value) => patch("importance", value) })),
-          h(Field, { label: "注入策略（是否每轮注入）" }, h(Select, { value: draft.injection_policy, options: POLICIES, label: "注入策略", onChange: (value) => patch("injection_policy", value) })),
-          h(Field, { label: "作用域" }, h(Select, { value: draft.scope, options: SCOPES, label: "作用域", onChange: (value) => patch("scope", value) })),
+          h(Field, { label: "注入策略（是否每轮注入）" }, h(Select, { value: draft.injection_policy, options: policies, label: "注入策略", onChange: (value) => patch("injection_policy", value) })),
+          h(Field, { label: "作用域" }, h(Select, { value: draft.scope, options: scopes, label: "作用域", onChange: (value) => patch("scope", value) })),
           h(
             "label",
             { style: S.field },
@@ -461,7 +468,8 @@ window.__ModuleLoader__.load({
             "button",
             {
               type: "button",
-              disabled: busy || !dirty,
+              disabled: busy || !dirty || blockedPolicy,
+              title: blockedPolicy ? "请选择当前记忆可用的注入策略" : undefined,
               style: { ...S.button, marginTop: 16, color: C.accent, borderColor: C.accent, opacity: busy || !dirty ? 0.45 : 1 },
               onClick: () => onSave(draft, row)
             },
@@ -656,7 +664,17 @@ window.__ModuleLoader__.load({
         loadDetail(id).catch((failure) => setError(failure instanceof Error ? failure.message : String(failure)));
       };
 
-      const save = async (draft, row) => {
+      const save = async (draft, row, confirmAlways = false) => {
+        if (draft.injection_policy === "always" && !confirmAlways) {
+          setConfirm({
+            title: "确认常驻注入？",
+            body: "允许保存后的内容进入每轮对话上下文。",
+            confirmLabel: "确认并保存",
+            danger: false,
+            run: () => save(draft, row, true)
+          });
+          return;
+        }
         setBusy(true);
         setError(null);
         try {
@@ -669,6 +687,7 @@ window.__ModuleLoader__.load({
             confidence: draft.confidence,
             subtype: draft.subtype,
             keywords: draft.keywords,
+            ...(confirmAlways ? { confirm_always: true } : {}),
             reason: draft.reason || "在 DSH 记忆面板里修改"
           });
           setNotice("已保存，旧值留在时间轴里");

@@ -11,10 +11,8 @@
 """
 from __future__ import annotations
 
-import json
-
 from . import const
-from .search import is_expired, search
+from .search import _compare_iso, is_expired, search
 from .util import now_iso
 from .store import Store
 from .text import normalize
@@ -105,6 +103,18 @@ def _label(mem: dict) -> str:
     return LABEL.get(mem["subtype"], mem["subtype"])
 
 
+def _automatic_policy(row: dict, now: str) -> bool:
+    policy = row["injection_policy"]
+    if policy == "always" and (row["scope"] != "global" or row["subject_type"] != "user"
+                               or row["subtype"] not in const.ALWAYS_ALLOWED.get(row["type"], ())):
+        return False
+    return (row["status"] == "active"
+            and policy in ("always", "contextual")
+            and row.get("invalidation") != "corrected"
+            and (not row.get("valid_from") or _compare_iso(row["valid_from"], now) <= 0)
+            and not is_expired(row, now))
+
+
 def stable_items(store: Store, *, user_id: str = "default", now: str | None = None) -> list[dict]:
     """C 通道候选：always 层里够稳、够短的那些。"""
     now = now or now_iso()
@@ -113,15 +123,11 @@ def stable_items(store: Store, *, user_id: str = "default", now: str | None = No
     for m in rows:
         # W-1.3：task 作用域的记忆只在一个任务里成立，绝不能进每轮都注入的稳定块
         # （它连 always 都申请不到，这里再显式挡一次，防历史数据/手工写入绕过）。
-        if m["scope"] == "task":
+        if not _automatic_policy(m, now):
             continue
         if float(m["confidence"]) < STABLE_MIN_CONFIDENCE:
             continue
         if len(normalize(m["content"])) > STABLE_MAX_CONTENT_CHARS:
-            continue
-        # W-3.4：过期事实绝不能进稳定块。它每一轮都会被重发，一旦过期就是
-        # 主动往模型嘴里塞旧结论——比"检索不到"危险得多（#48）。
-        if is_expired(m, now):
             continue
         out.append(m)
     out.sort(key=lambda m: (-const.IMPORTANCE_VALUE[m["importance"]], m["created_at"]))
@@ -135,8 +141,7 @@ def stable_block(
     items = stable_items(store, user_id=user_id, now=now)
     # 注意：这里不记计数。稳定块是**每个 step 都会重新组装**的热路径（DSH 每步调
     # assemble → section.text()），一次 UPSERT 看似便宜，乘以每轮多个 step 就是把
-    # 读路径变成写路径。要统计注入量，看 read_for_context 的 inject_items /
-    # inject_expected（那是每轮一次，不是每步一次）。
+    # 读路径变成写路径。注入量由宿主在组装时按可观测阶段记录。
     picked: list[dict] = []
     used = 0
     for m in items:
@@ -149,7 +154,7 @@ def stable_block(
         used += len(line)
     if not picked:
         return {"text": "", "ids": [], "lines": []}
-    lines = [HEADER_STABLE] + [p["line"] for p in picked]
+    lines = [HEADER_STABLE] + [p["line"] for p in picked] + [FOOTER]
     return {"text": "\n".join(lines), "ids": [p["memory"]["id"] for p in picked], "lines": lines}
 
 
@@ -168,6 +173,7 @@ def _domain_rules(
     """
     if not domain:
         return []
+    now = now or now_iso()
     excluded = exclude or set()
     rows = store.query(
         user_id=user_id, status="active", type="profile", subtype="interaction",
@@ -182,7 +188,7 @@ def _domain_rules(
             continue
         if float(row.get("confidence") or 0) < DOMAIN_RULE_MIN_CONFIDENCE:
             continue
-        if is_expired(row, now):
+        if not _automatic_policy(row, now):
             continue
         out.append(row)
     return out
@@ -202,6 +208,7 @@ def context_block(
     exclude = exclude_ids or set()
     if not query or len(normalize(query)) < 2:
         return {"text": "", "ids": [], "groups": {}}
+    now = now or now_iso()
 
     debug: dict = {}
     hits = search(
@@ -209,7 +216,7 @@ def context_block(
         policies=("contextual", "always"), limit=const.K_MAX, now=now,
         debug=debug,
     )
-    hits = [h for h in hits if h["memory"]["id"] not in exclude]
+    hits = [h for h in hits if h["memory"]["id"] not in exclude and _automatic_policy(h["memory"], now)]
 
     # 领域约定补位：scope=domain 的 interaction 记忆是"在这个领域里该怎么帮这个人"，
     # 它跟当前问句常常没有一个共同词（问"极限题怎么下手"，约定写的是"讲数学题先讲思路"）。
@@ -297,24 +304,13 @@ def read_for_context(
     now: str | None = None,
 ) -> dict:
     """Read Pipeline 的对外出口：两条通道一次算清，排除重复。"""
+    now = now or now_iso()
     stable = stable_block(store, user_id=user_id, now=now)
     ctx = context_block(
         store, query, domain=domain, task_key=task_key, user_id=user_id,
         exclude_ids=set(stable["ids"]), now=now,
     )
     ids = stable["ids"] + ctx["ids"]
-    chars = len(stable["text"]) + len(ctx["text"])
-    # 模块 6：注入规模只记账，不参与任何排序
-    store.counter_bump("inject_items", len(ids))
-    store.counter_bump("inject_chars", chars)
-    # 模块 7：运行时读日志（前 80 字 query 摘要 + 过程数字），给自己排错用。
-    # 只记"查了什么"不记"答了什么"，且每次写后裁剪到最近 200 条。
-    if query:
-        try:
-            store.observe("read", subject=query[:80], detail=json.dumps(ctx.get("debug") or {}, ensure_ascii=False))
-            store.trim_observations("read", keep=READ_LOG_KEEP)
-        except Exception:  # noqa: BLE001 - 日志失败不能影响注入
-            pass
     # O2：宿主用它决定"要不要提醒模型自愈"——空库里提醒只会让模型白搜一次。
     has_memory = bool(store.query(user_id=user_id, status="active", limit=1))
     return {

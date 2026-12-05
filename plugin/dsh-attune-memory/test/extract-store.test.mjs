@@ -27,13 +27,14 @@ mkdirSync(TMP, { recursive: true })
 for (const suffix of ['', '-wal', '-shm']) rmSync(`${DB}${suffix}`, { force: true })
 
 const handlers = new Map()
+const registeredTools = new Map()
 const ctx = {
   logger: { info() {}, warn() {}, debug() {}, error() {} },
   effect(fn) {
     return fn() ?? (() => {})
   },
   systemPrompt: { section() {}, context() {} },
-  tools: { register() {} },
+  tools: { register(tool) { registeredTools.set(tool.name, tool) } },
   inject() {},
   get() {
     return undefined
@@ -104,25 +105,74 @@ const c2 = metrics2.counters ?? {}
 assert(Number(c2.extract_blocked) >= 1, `blocked 应 ≥1，实际 ${c2.extract_blocked}`)
 assert(Number(c2.extract_failed) === 0, `不该有失败，实际 ${c2.extract_failed}`)
 
-// ---- 第三轮：模型这轮自己写过（actor=user），抽取应跳过并记账 -----------------
+// ---- 第三轮：用真实工具调用、会话执行上下文和推断写入验证跳过 -----------------
 emit('turn/start', {})
 emit('user/message', human('u-3', '我叫王五，记住了吗？'))
-// 模型自己写记忆发生在**这一轮之内**（turn/start 之后）——v0.3.0 起引擎时间戳
-// 精确到毫秒，写在 turn 之前就不会落进本轮的 recent 窗口（这是对的，别把
-// 上一轮写过的记忆算成"这轮已经写过"）。
-const seeded = await engine.call('add', {
+const seeded = await registeredTools.get('memory_remember').execute({
   content: '用户希望回答先给结论再给细节。',
   type: 'profile',
   subtype: 'interaction',
-  explicit: true,
-})
+}, { session: { id: 'extract-s1' } })
 emit('turn/end', {})
 await settle()
 
 const metrics3 = await engine.call('metrics', { limit: 5 })
 const c3 = metrics3.counters ?? {}
 assert(Number(c3.extract_skipped) >= 1, `模型自己写过时应记 skipped，实际 ${c3.extract_skipped}`)
-assert(seeded?.memory?.id, '种子写入应成功')
+assert(seeded.startsWith('WRITE_OK'), '种子写入应成功')
+const recordedWrite = (await engine.call('list', { status: 'active', limit: 20 }))
+  .find((row) => row.content.includes('先给结论再给细节'))
+assert(recordedWrite?.metadata?.operation_origin === 'model_tool', '工具来源单独记录')
+assert(recordedWrite.source_conversation_id === 'extract-s1', '来源绑定到实际会话')
+
+emit('turn/start', {}, 'other-session')
+emit('user/message', human('u-4', '以后请在示例里标出量纲。'), 'other-session')
+await engine.call('add', { content: '用户喜欢用白纸记录实验步骤。', type: 'profile',
+  subtype: 'preference', explicit: true })
+emit('turn/end', {}, 'other-session')
+await settle()
+assert((await engine.call('metrics')).counters.extract_skipped === c3.extract_skipped,
+  '其他来源的显式写入不能跳过该会话的提取')
+
+// 预览通过后，提交可能因库状态变化而忽略。只替换这两步的回包，真实引擎仍记统计。
+const realCall = EngineClient.prototype.call
+const commitCases = [
+  ['add', 'written'],
+  ['touch', 'written'],
+  ['update', 'written'],
+  ['supersede', 'written'],
+  ['ignore', 'blocked'],
+  [null, 'failed'],
+]
+try {
+  for (const [action, bucket] of commitCases) {
+    let commits = 0
+    EngineClient.prototype.call = function (op, ...args) {
+      if (op === 'preview') return Promise.resolve({ would: 'add' })
+      if (op === 'add') {
+        commits += 1
+        if (action === null) return Promise.reject(new Error('fixture add error'))
+        return Promise.resolve({ action, reason: 'fixture commit result' })
+      }
+      return realCall.call(this, op, ...args)
+    }
+    const session = `commit-${action}`
+    const before = (await engine.call('metrics')).counters
+    emit('turn/start', {}, session)
+    emit('user/message', human(session, '记住：以后请先讲思路再给步骤。'), session)
+    emit('turn/end', {}, session)
+    await settle()
+    const after = (await engine.call('metrics')).counters
+    assert(commits > 0, `${action} 应调用 add 至少一次`)
+    for (const metric of ['written', 'blocked', 'failed']) {
+      const delta = (after[`extract_${metric}`] ?? 0) - (before[`extract_${metric}`] ?? 0)
+      assert(delta === (metric === bucket ? commits : 0), `${action}: ${metric} 实际增量 ${delta}`)
+    }
+  }
+} finally {
+  EngineClient.prototype.call = realCall
+}
+
 
 try {
   rmSync(DB, { force: true })

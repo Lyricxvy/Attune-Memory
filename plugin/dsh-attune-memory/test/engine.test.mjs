@@ -9,6 +9,7 @@
  * 跑法：node plugin/dsh-attune-memory/test/engine.test.mjs
  * （不要用 node --test：本沙箱里 test runner 起子进程会 EPERM）
  */
+import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -109,6 +110,48 @@ test('启动自检与引擎的写操作集合一致（含 tick）', async () => 
   } finally {
     client.close()
     cleanup(dir)
+  }
+})
+
+test('describe 一次超时后，暂时拒绝写入并在后续调用恢复', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'attune-contract-recovery-'))
+  const { name } = copyEnginePkg(root)
+  writeFileSync(join(root, 'delayed_contract.py'), `
+import json
+import sys
+from ${name} import Memory
+from ${moduleFor(name)} import handle
+
+with Memory(sys.argv[1]) as mem:
+    skip_first_describe = True
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request["op"] == "describe" and skip_first_describe:
+            skip_first_describe = False
+            continue
+        print(json.dumps(handle(mem, request)), flush=True)
+`, 'utf8')
+  const client = newClient(join(root, 'memory.db'), {
+    engineDir: root, engineModule: 'delayed_contract', timeoutMs: 500,
+  })
+  const args = { content: '用户偏好图文并列的技术说明', type: 'profile', subtype: 'interaction' }
+  try {
+    await assert.rejects(client.call('add', args), (error) => {
+      assert.equal(error.code, 'TIMEOUT')
+      assert.ok(!error.mayHaveApplied, '超时的是读取契约，原始写入还未发送')
+      return true
+    })
+    assert.equal(client.contract.state, 'unavailable')
+    assert.equal((await client.call('stats')).total, 0)
+    assert.equal(client.contract.state, 'unavailable', '冷却期内读请求不触发重新探测')
+    await new Promise((resolve) => setTimeout(resolve, 1050))
+    assert.equal((await client.call('add', args)).action, 'add')
+    assert.equal(client.contract.state, 'ok')
+    assert.equal(client.contract.detail, '')
+    assert.equal((await client.call('stats')).total, 1)
+  } finally {
+    client.close()
+    cleanup(root)
   }
 })
 

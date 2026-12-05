@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import traceback
@@ -55,7 +56,10 @@ def _op_preview(mem: Memory, a: dict[str, Any]) -> Any:
 
 
 def _op_update(mem: Memory, a: dict[str, Any]) -> Any:
-    return mem.update(a["id"], reason=a.get("reason", "模型修正"), **dict(a["fields"]))
+    fields = dict(a["fields"])
+    if "origin" in fields or "reason" in fields:
+        raise CandidateError("origin 和 reason 必须作为 update 的独立参数")
+    return mem.update(a["id"], reason=a.get("reason", "模型修正"), origin=a.get("origin", "local"), **fields)
 
 
 def _op_supersede(mem: Memory, a: dict[str, Any]) -> Any:
@@ -79,7 +83,7 @@ def _op_restore(mem: Memory, a: dict[str, Any]) -> Any:
 
 
 def _op_purge(mem: Memory, a: dict[str, Any]) -> Any:
-    return mem.purge(a["id"], reason=a.get("reason", "物理删除"))
+    return mem.purge(a["id"], reason=a.get("reason", "物理删除"), forget_first=a.get("forget_first") is True)
 
 
 def _op_get(mem: Memory, a: dict[str, Any]) -> Any:
@@ -172,7 +176,7 @@ OPS: dict[str, OpSpec] = {
          "source_message_id", "source_conversation_id", "valid_from", "valid_until", "metadata",
          "temporal_kind", "invalidation", "event_date", "last_verified"),
         ("content", "type", "subtype"), False, _op_preview),
-    "update": OpSpec(("id", "fields", "reason"), ("id", "fields"), True, _op_update),
+    "update": OpSpec(("id", "fields", "reason", "origin"), ("id", "fields"), True, _op_update),
     "supersede": OpSpec(
         ("id", "content", "reason", "confidence", "importance", "keywords",
          "injection_policy", "valid_until", "metadata", "invalidation"),
@@ -183,7 +187,7 @@ OPS: dict[str, OpSpec] = {
     "delete": OpSpec(("id", "reason"), ("id",), True, _op_forget),
     "forget": OpSpec(("id", "reason"), ("id",), True, _op_forget),
     "restore": OpSpec(("id", "reason"), ("id",), True, _op_restore),
-    "purge": OpSpec(("id", "reason"), ("id",), True, _op_purge),
+    "purge": OpSpec(("id", "reason", "forget_first"), ("id",), True, _op_purge),
     "get": OpSpec(("id",), ("id",), False, _op_get),
     "explain": OpSpec(("id",), ("id",), False, _op_explain, "assembly"),
     "list": OpSpec(("status", "type", "subtype", "domain_key", "policy", "limit", "offset"),
@@ -277,19 +281,31 @@ def handle(mem: Memory, req: dict) -> dict:
     # 第二次起原样返回第一次的结果，而不是再写一遍。只缓存成功结果——失败允许重试。
     cfg = dict(args)
     dedupe = cfg.pop("__dedupe", None)
-    if dedupe and op in WRITE_OPS:
-        saved = mem.store.request_get(str(dedupe))
-        if saved is not None:
-            return {"id": rid, "ok": True, "result": json.loads(saved["response"]),
-                    "deduped": True}
-
     try:
-        result = _call(mem, str(op), cfg)
         if dedupe and op in WRITE_OPS:
-            try:
-                mem.store.request_put(str(dedupe), str(op), json.dumps(result, ensure_ascii=False))
-            except Exception:  # noqa: BLE001 - 记幂等键失败不能把成功的写入变成失败
-                pass
+            operation = str(op)
+            _check_args(operation, cfg)
+            signature = hashlib.sha256(json.dumps(
+                [mem.user_id, cfg], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            ).encode()).hexdigest()
+            with mem.store.tx():
+                saved = mem.store.request_get(str(dedupe))
+                if saved is not None:
+                    response = json.loads(saved["response"])
+                    if saved["op"] != operation:
+                        raise RpcError("幂等键已用于另一操作")
+                    if isinstance(response, dict) and response.get("format") == "attune.rpc-replay/v1":
+                        if response["signature"] != signature:
+                            raise RpcError("幂等键已用于不同参数")
+                        response = response["result"]
+                    return {"id": rid, "ok": True, "result": response, "deduped": True}
+                result = _call(mem, operation, cfg)
+                mem.store.request_put(str(dedupe), operation, json.dumps(
+                    {"format": "attune.rpc-replay/v1", "signature": signature, "result": result},
+                    ensure_ascii=False,
+                ))
+        else:
+            result = _call(mem, str(op), cfg)
         return {"id": rid, "ok": True, "result": result}
     except (CandidateError, InvariantError, RpcError, KeyError) as exc:
         # 这四类是"用户/调用方能纠正的错误"：直接给原因，不附 traceback。

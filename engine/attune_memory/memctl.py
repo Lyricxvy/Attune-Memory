@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -38,13 +37,11 @@ if __package__ in (None, ""):  # 支持 `python memctl.py` 直接跑
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from attune_memory import Memory  # noqa: E402
+from attune_memory.config import ConfigError, Settings  # noqa: E402
 
 
 def default_db() -> str:
-    home = os.environ.get("DSH_HOME")
-    if home:
-        return str(Path(home) / "memory" / "memory.db")
-    return str(Path.cwd() / "memory.db")
+    return Settings().database(legacy_dsh=True)
 
 
 def _cut(text: str, width: int) -> str:
@@ -169,7 +166,7 @@ def _fields_from_args(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="memctl", description="DeepSeek Harness 记忆库管理")
-    parser.add_argument("--db", default=default_db(), help="SQLite 路径（默认 $DSH_HOME/attune-memory/memory.db）")
+    parser.add_argument("--db", help="SQLite 路径，覆盖环境及默认路径")
     parser.add_argument("--json", action="store_true", help="输出 JSON 而不是表格")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -227,7 +224,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     status = args.status if getattr(args, "status", None) not in (None, "all") else None
 
-    with Memory(args.db) as mem:
+    try:
+        database = Settings().database(args.db, legacy_dsh=True)
+    except ConfigError as exc:
+        parser.error(str(exc))
+
+    with Memory(database) as mem:
         if args.cmd == "list":
             rows = mem.list(status=status, type=args.type, subtype=args.subtype,
                             domain_key=args.domain, policy=args.policy, limit=args.limit)
@@ -266,8 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "forget":
             try:
                 if args.hard:
-                    mem.forget(args.id, reason=args.reason)
-                    mem.purge(args.id, reason=args.reason)
+                    mem.purge(args.id, reason=args.reason, forget_first=True)
                     print(f"已物理删除 {args.id}（不可恢复）")
                 else:
                     row = mem.forget(args.id, reason=args.reason)
