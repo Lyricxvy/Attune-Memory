@@ -17,9 +17,16 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 单元测试
+      - name: 安装独立运行组件
+        working-directory: engine
+        run: python -m pip install '.[dotenv,http]'
+
+      - name: 单元测试与 MCP 集成测试
         working-directory: engine
         run: python -m unittest discover -s tests -v
+
+      - name: 独立运行演示
+        run: attune-setup --demo
 
       - name: 评估场景 A–E
         working-directory: engine
@@ -39,32 +46,34 @@ jobs:
         with:
           node-version: "22"
 
-      - name: 布局防复发闸（3 断言：包名探测自洽、测试里无裸写包名、副本可复制）
-        run: node plugin/dsh-attune-memory/test/layout-guard.test.mjs
+      - name: 插件测试
+        working-directory: plugin/dsh-attune-memory
+        run: npm test
 
-      - name: 注入与去重（12 组）
-        run: node plugin/dsh-attune-memory/test/recall.test.mjs
-
-      - name: RPC 客户端（3 组）
-        run: node plugin/dsh-attune-memory/test/engine.test.mjs
-
-      - name: 确定性抽取（句式边界）
-        run: node plugin/dsh-attune-memory/test/extract.test.mjs
-
-      - name: 面板渲染（2 组）
-        run: node plugin/dsh-attune-memory/test/panel.test.mjs
-
-      - name: 路由契约（假 ctx + 真引擎）
-        run: node plugin/dsh-attune-memory/test/routes.test.mjs
-
-      - name: 路由桩（不启引擎）
-        run: node plugin/dsh-attune-memory/test/routes.stub.test.mjs
-
-      - name: 端到端穿透（6 组，真 Python 子进程）
-        run: node plugin/dsh-attune-memory/test/e2e.test.mjs
-
-      - name: 抽取落库与四计数（真引擎）
-        run: node plugin/dsh-attune-memory/test/extract-store.test.mjs
-
-      - name: 工具层 schema 与透传（6 组）
-        run: node plugin/dsh-attune-memory/test/tools.test.mjs
+  compose:
+    name: Docker Compose 启动验证
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build --detach
+      - name: 验证 HTTP 鉴权与容器内演示
+        run: |
+          status=$(curl --silent --show-error --retry 15 --retry-all-errors --retry-delay 2 --max-time 5 \
+            --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8765/mcp)
+          test "$status" = 401
+          bearer=$(docker compose exec -T memory cat /data/mcp-token)
+          curl --silent --show-error --fail \
+            --header "Authorization: Bearer $bearer" \
+            --header 'Content-Type: application/json' \
+            --header 'Accept: application/json, text/event-stream' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"compose-smoke","version":"1"}}}' \
+            http://127.0.0.1:8765/mcp \
+            | jq --exit-status '.result.serverInfo.name == "attune-memory"'
+          docker compose exec -T memory attune-setup --demo
+      - if: failure()
+        run: docker compose logs --no-color
+      - if: always()
+        run: docker compose down --volumes

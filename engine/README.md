@@ -1,7 +1,44 @@
 # Memory Engine V1
 
-DeepSeek Harness 长期记忆系统的独立内核。**只依赖 Python 标准库**（`sqlite3` / `json` / `dataclasses`），
-不含任何 harness 代码、不 import 宿主、不发网络请求。P8 把它当外部进程用，P9 的界面也是通过它读写。
+谐律的独立记忆内核。默认使用 Python 标准库与 SQLite，启动、写入与词法检索均可离线运行。可选的 MCP、嵌入与向量索引适配在运行入口通过配置启用。
+
+## Quickstart
+
+在仓库的 `engine` 目录，用 Python 3.11 或更新版本运行。第一条命令用临时 SQLite 库写一条合成记忆，关闭后重开并检索。第二条初始化持续使用的默认库。
+
+```sh
+python bootstrap.py --demo
+python bootstrap.py
+```
+
+独立运行时，默认数据位于 Windows 的 `%LOCALAPPDATA%/attune-memory`，或其他平台的 `$XDG_DATA_HOME/attune-memory`，缺少 XDG 路径时使用 `~/.local/share/attune-memory`。设置 `DSH_HOME` 后，CLI 和 MCP 优先使用其下的 `attune-memory/memory.db`，当前库不存在时会发现已有的 `memory/memory.db`。DSH 插件同样支持这两个位置。需要在多个宿主共享数据库时，请在各宿主的进程环境设置同一个绝对 `ATTUNE_DB_PATH`，或用插件的 `dbPath` 指定。
+
+### Cursor / Claude Desktop
+
+```sh
+python -m pip install .
+```
+
+将对应模板中 `mcpServers` 的条目合入 [Cursor 配置示例](examples/cursor_mcp.json) 所示的 `.cursor/mcp.json`，或 [Claude Desktop 配置示例](examples/claude_desktop_config.json) 所示的 `claude_desktop_config.json`。宿主找不到 `attune-mcp` 时，把 `command` 改为安装生成的入口绝对路径，或改用 Python 解释器的绝对路径并设置 `args` 为 `["-m", "attune_memory.mcp"]`。以 `memory_search` 出现在工具列表并可查询为接入成功。stdio 日志写标准错误，含启动、握手、降级和查询结果数量。
+
+### Docker Compose
+
+```sh
+docker compose up --build -d
+```
+
+容器提供 `http://127.0.0.1:8765/mcp`，数据保存在 `memory-data` 卷。容器首次启动在服务账户的私有卷目录创建 token 文件。Windows 原生运行时，文件权限继承父目录的 ACL，请使用自己的私有目录。需要 HTTP 接入时，在本机终端用 `docker compose exec -T memory cat /data/mcp-token` 读取 token，并在客户端使用 `Authorization: Bearer <token>`。日志用 `docker compose logs memory` 查看。
+
+Compose 默认只向宿主回环地址发布端口。Python HTTP 服务的 `ATTUNE_HTTP_BIND` 接受 IPv4 或 IPv6 地址。自定义入口时，用 `ATTUNE_HTTP_ALLOWED_HOSTS` 配置带端口的可信 Host，用 `ATTUNE_HTTP_ALLOWED_ORIGINS` 配置包含协议的可信 Origin，各项用逗号分隔。需要外部索引时，可在运行 Compose 的环境中设置索引配置，并通过 `ATTUNE_DOCKER_EXTRAS=http,dotenv,chroma` 或 `ATTUNE_DOCKER_EXTRAS=http,dotenv,milvus` 安装相应客户端。
+
+### 可选配置与语义检索
+
+安装 `python -m pip install '.[dotenv]'` 后，可复制 [.env.example](.env.example) 到自己的配置目录作为 `.env`。Windows 默认与数据目录相同，其他平台使用 `$XDG_CONFIG_HOME/attune-memory` 或 `~/.config/attune-memory`。也可用 `ATTUNE_ENV_FILE` 指定实际文件的绝对路径。Python 入口依次读取显式 CLI 参数、非空进程环境变量、dotenv 文件和默认值。DSH 插件读取宿主配置和宿主进程环境。相对路径以启动目录解析，桌面宿主配置请使用绝对路径。
+
+- 保持 `ATTUNE_EMBEDDING_PROVIDER=off` 时使用本地词法检索。`local` 提供可重复的离线哈希向量，适合验证索引流程。`openai` 与 `ollama` 使用相应的嵌入接口。首次启用时按示例设置模型名、地址与需要的凭证。OpenAI 接收到索引中的事实正文及检索查询，请只对允许交给该服务的库启用。
+- `ATTUNE_VECTOR_STORE=sqlite` 保存本地向量。要连接已有 Chroma 或 Milvus 服务，先安装 `.[chroma]` 或 `.[milvus]`，然后设置 `ATTUNE_VECTOR_STORE`、`ATTUNE_VECTOR_URL` 和需要的 `ATTUNE_VECTOR_TOKEN`。SQLite 继续保存事实和审计历史。
+- 使用 `python bootstrap.py --reindex` 建索引。切换模型、数据库，或完成事实批量更新后重建；同一配置会在完整写入后替换索引代际。检索实时核对事实状态及内容版本，过期、删除和旧正文的向量无法重新返回事实。可选服务暂不可用时 MCP 检索退回词法模式。以前用另一套模型创建的远端索引独立保留，可在服务端清理。
+- `ATTUNE_SEARCH_LIMIT` 设置 MCP 默认 Top-K。DSH 的 `ATTUNE_DSH_PROMPT_FILE` 指向本地补充提示文件，`ATTUNE_DSH_EXTRACT_FALLBACK=off` 可关闭自动抽取。事实的存取权限、类型约束与默认排序保持统一。
 
 - 设计依据：`../MEMORY_SCHEMA_V1.md`（表结构）、`../MEMORY_WRITE_PIPELINE.md`（写决策）、
   `../MEMORY_READ_PIPELINE.md`（读取与预算）、`../MEMORY_RETRIEVAL_V1.md`（检索与打分）、
@@ -12,7 +49,7 @@ DeepSeek Harness 长期记忆系统的独立内核。**只依赖 Python 标准�
 
 ```
 engine/
-├── memory/
+├── attune_memory/
 │   ├── const.py     枚举、阈值、预算、句式表（所有"魔法值"都在这里）
 │   ├── db.py        DDL（主表 24 列 + memory_change + memory_meta + 8 索引）
 │   ├── util.py      时间与 id（UTC 秒精度字符串，可字典序比较）
@@ -24,6 +61,9 @@ engine/
 │   ├── explain.py   可解释性：时间轴、版本 diff、状态理由
 │   ├── manager.py   Memory 门面（add/search/list/forget/explain/read_for_context/tick…）
 │   ├── rpc.py       stdio JSON-RPC，一行请求一行响应（给 Node 插件调用）
+│   ├── config.py    独立应用的配置与路径
+│   ├── mcp.py       MCP stdio 入口，按配置可启用 mcp_http.py
+│   ├── retrieval.py 可选向量检索与重建（embeddings.py、indexes.py）
 │   └── __init__.py  对外导出
 └── tests/
     └── test_engine.py   主测试集（条数随版本增长，以实际输出为准）
@@ -34,13 +74,6 @@ engine/
 ```
 cd engine
 python -m unittest discover -s tests
-```
-
-最近一次结果（2026-11-13，Python 3.11.5）：
-
-```
-Ran <N> tests in <t>s
-OK
 ```
 
 覆盖范围：写入七种动作（含 IGNORE 的三种触发、TOUCH 的置信度封顶、主体坍缩拒绝）、
@@ -121,5 +154,5 @@ get/explain/list/search/find_similar/read_for_context/stats/tick`。
 ## 已知局限（属于 V2/V3，不是遗漏）
 
 - 单字查询不参与匹配（`"熵"`），查询侧不做自由分词；中文 Bigram/FTS5 在 V2。
-- 没有向量检索、没有关系图、没有后台整理任务。
+- 关系图与后台整理任务尚待实现。可选 SQLite 向量索引逐条计算相似度，适合本地小型库。
 - `use_count` / `inject_count` 只记账，不参与打分（正反馈会让"被注入多的"越来越容易被注入）。

@@ -15,9 +15,10 @@
  * 写入（ADR-006）：模型工具为主，`turn/end` 的确定性句式抽取为辅。
  * 引擎（ADR-008）：常驻 Python 子进程 + stdio JSON-RPC；任何一步失败都 fail-open。
  */
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { EngineClient } from './engine.js'
 import { extractCandidates } from './extract.js'
@@ -39,6 +40,7 @@ const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000
 export function apply(ctx, config = {}) {
   const settings = resolveConfig(config)
   const log = ctx.logger ?? console
+  const manualSupplement = readSupplement(settings.manualFile, log)
 
   const engine = new EngineClient({
     python: settings.python,
@@ -52,6 +54,8 @@ export function apply(ctx, config = {}) {
     debug: settings.debug,
   })
   const recall = new Recall({ engine, log })
+  const manualFor = (context) => [recall.manualFor(String(context?.agent?.session?.id ?? '')), manualSupplement]
+    .filter(Boolean).join('\n\n')
   let disposed = false
 
   /** 会话 → 本回合待抽取的真人消息（turn/end 时消费）。 */
@@ -81,7 +85,8 @@ export function apply(ctx, config = {}) {
     name: 'memory:manual',
     order: MANUAL_ORDER,
     // 常量手册：文本一旦稳定，system 节点就不动，KV 前缀不会被我们自己打断。
-    text: (context) => recall.manualFor(String(context?.agent?.session?.id ?? '')),
+    interpolate: false,
+    text: manualFor,
   })
 
   // ---------------------------------------------------------------- S2 通道
@@ -105,7 +110,7 @@ export function apply(ctx, config = {}) {
       ...presentation,
       sections: presentation.sections.map((section) => {
         if (section.name === 'memory:manual') {
-          return { ...section, text: recall.manualFor(String(context?.agent?.session?.id ?? '')) }
+          return { ...section, text: manualFor(context) }
         }
         if (section.name === 'memory:stable') return { ...section, text: available ? recall.stableText : '' }
         return section
@@ -204,7 +209,7 @@ export function apply(ctx, config = {}) {
         pendingTexts.delete(sessionId)
         const turn = turns.get(sessionId)
         turns.delete(sessionId)
-        if (texts && texts.length > 0 && turn) {
+        if (settings.extractFallback && texts && texts.length > 0 && turn) {
           void extractAndStore(texts, turn, recentTexts.get(sessionId) ?? [])
         }
         // 回合结束顺手刷新稳定块：别的地方（工具/另一个会话）可能刚写过库。
@@ -321,14 +326,29 @@ export function apply(ctx, config = {}) {
   // 启动时就拉一次，让第一轮的 S1/S2 通道就有内容（失败也无所谓，pre-step 会再试）。
   void recall.refresh()
 
-  log.info?.(`dsh-attune-memory: 已挂载（engine=${settings.engineDir}，db=${settings.dbPath}）`)
+  log.info?.('dsh-attune-memory: 服务已挂载')
+}
+
+function readSupplement(path, log) {
+  if (!path) return ''
+  try {
+    const info = statSync(path)
+    if (!info.isFile() || info.size > 4096) throw new Error('invalid file')
+    return readFileSync(path, 'utf8').trim()
+  } catch {
+    log.warn?.('dsh-attune-memory: 无法加载补充提示，请检查配置文件与 4 KiB 长度限制')
+    return ''
+  }
 }
 
 function resolveConfig(config) {
-  const engineDir = config.engineDir ?? process.env.DSH_ATTUNE_MEMORY_ENGINE_DIR
-  if (!engineDir) throw new Error('dsh-attune-memory: 缺少 engineDir 配置（或环境变量 DSH_ATTUNE_MEMORY_ENGINE_DIR）')
+  const engineDir = config.engineDir || process.env.DSH_ATTUNE_MEMORY_ENGINE_DIR
+    || fileURLToPath(new URL('../../../engine/', import.meta.url))
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-  const dbPath = config.dbPath ?? process.env.DSH_ATTUNE_MEMORY_DB ?? join(home, 'attune-memory', 'memory.db')
+  const currentDb = join(home, 'attune-memory', 'memory.db')
+  const legacyDb = join(home, 'memory', 'memory.db')
+  const dbPath = config.dbPath || process.env.ATTUNE_DB_PATH?.trim() || process.env.DSH_ATTUNE_MEMORY_DB?.trim()
+    || (statSync(legacyDb, { throwIfNoEntry: false })?.isFile() && !existsSync(currentDb) ? legacyDb : currentDb)
   // SQLite 不会替我们建目录；第一次跑就崩在这里会让人以为是引擎坏了。
   try {
     mkdirSync(dirname(dbPath), { recursive: true })
@@ -341,6 +361,9 @@ function resolveConfig(config) {
     engineModule: config.engineModule ?? process.env.DSH_ATTUNE_MEMORY_ENGINE_MODULE ?? 'attune_memory.rpc',
     python: config.python ?? process.env.DSH_ATTUNE_MEMORY_PYTHON ?? 'python',
     timeoutMs: Number(config.timeoutMs ?? 5000),
+    manualFile: config.manualFile || process.env.ATTUNE_DSH_PROMPT_FILE,
+    extractFallback: config.extractFallback ?? !['0', 'false', 'off'].includes(
+      String(process.env.ATTUNE_DSH_EXTRACT_FALLBACK || '').toLowerCase()),
     debug: config.debug === true,
   }
 }
