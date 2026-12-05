@@ -1,8 +1,8 @@
-# 谐律 · Attune Memory
+# Attune Memory
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
 
-谐律为 AI 助手保存跨会话记忆。它能记录用户偏好、领域约定、当前状态和经历，并在后续对话需要时找回相关内容。默认使用本机 SQLite 和离线词法检索，无需 API Key 或模型服务。
+Attune Memory 为 AI 助手保存跨会话记忆。它能记录用户偏好、领域约定、当前状态和经历，并在后续对话需要时找回相关内容。默认使用本机 SQLite 和离线词法检索，无需 API Key 或模型服务。
 
 本版的记忆引擎、宿主接入和升级步骤见 [v0.4.0 更新说明](docs/releases/v0.4.0/RELEASE_NOTES.md)。
 
@@ -11,8 +11,8 @@
 需要 Git 和 Python 3.11 或更新版本。演示无需安装 Python 依赖。
 
 ```sh
-git clone --branch v0.4.0 https://github.com/Lyricxvy/dsh-attune-memory.git
-cd dsh-attune-memory/engine
+git clone --branch v0.4.0 https://github.com/Lyricxvy/Attune-Memory.git
+cd Attune-Memory/engine
 python bootstrap.py --demo
 ```
 
@@ -40,6 +40,6 @@ python bootstrap.py --demo
 
 ## 验证与许可
 
-查看[引擎、插件和 Docker Compose 的 CI 记录](https://github.com/Lyricxvy/dsh-attune-memory/actions/workflows/tests.yml)。CI 覆盖容器启动、HTTP 鉴权和 MCP 握手。Cursor、Claude Desktop 与真实外部服务的联调仍待验证。
+查看[引擎、插件和 Docker Compose 的 CI 记录](https://github.com/Lyricxvy/Attune-Memory/actions/workflows/tests.yml)。CI 覆盖容器启动、HTTP 鉴权和 MCP 握手。Cursor、Claude Desktop 与真实外部服务的联调仍待验证。
 
 项目使用 [MIT 许可证](LICENSE)。
