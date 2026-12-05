@@ -64,6 +64,42 @@ async function ok(client, op, args) {
   return result
 }
 
+test('v0.3.1：真实 RPC 的预览与写入、工具展示、日期校验', async () => {
+  const { db, cleanup } = tmpDb('v031')
+  const client = newClient(db)
+  try {
+    const tools = buildTools(client, { taskKey: () => 'fixture-task', domainFor: () => 'science' })
+    const preview = tools.find((tool) => tool.name === 'memory_preview')
+    const remember = tools.find((tool) => tool.name === 'memory_remember')
+    const job = { content: '用户下个月开始实习', type: 'state', subtype: 'activity', explicit: true }
+    const planned = await client.call('preview', job)
+    const actual = await client.call('add', job)
+    assert.equal(planned.would, 'ignore')
+    assert.equal(actual.action, planned.would)
+    assert.equal(actual.reason, planned.reason)
+    assert.match(await preview.execute(job), /会怎么处理：ignore/)
+    assert.match(await remember.execute(job), /WRITE_OK ignore/)
+
+    const task = { content: 'Synthetic task note about telescope alignment', type: 'domain', subtype: 'fact',
+      scope: 'task', explicit: true }
+    assert.match(await preview.execute(task), /会怎么处理：add/)
+    assert.match(await remember.execute(task), /WRITE_OK add/)
+    const [saved] = await client.call('list', { type: 'domain' })
+    assert.equal(saved.metadata.task_key, 'fixture-task')
+    assert.equal(saved.domain_key, 'science')
+    assert.match(await preview.execute({ ...task, temporal_kind: 'invalid' }), /READ_FAILED[\s\S]*temporal_kind/)
+
+    const fields = { temporal_kind: 'event', event_date: '2026-01-31', last_verified: '2026-02-01' }
+    assert.equal((await client.call('update', { id: saved.id, fields })).event_date, '2026-01-31')
+    await assert.rejects(() => client.call('update', { id: saved.id, fields: { last_verified: 'not-a-date' } }),
+      /last_verified/)
+    assert.equal((await client.call('get', { id: saved.id })).last_verified, '2026-02-01')
+  } finally {
+    client.close()
+    cleanup()
+  }
+})
+
 // --------------------------------------------------------------------- 1. 矩阵
 test('契约矩阵：每个 op 的 happy path + 两类非法输入', async () => {
   const { db, cleanup } = tmpDb('matrix')
@@ -95,6 +131,10 @@ test('契约矩阵：每个 op 的 happy path + 两类非法输入', async () =>
       confidence: 0.9, explicit: true,
     })
     const id2 = seeded2.memory.id
+    const id3 = (await ok(client, 'add', {
+      content: '用户习惯用具体的例子理解公式。', type: 'profile', subtype: 'interaction',
+      explicit: true,
+    })).memory.id
 
     const happy = {
       describe: () => ok(client, 'describe', {}),
@@ -102,7 +142,7 @@ test('契约矩阵：每个 op 的 happy path + 两类非法输入', async () =>
       preview: () => ok(client, 'preview', { content: '用户叫李四。', type: 'profile', subtype: 'identity' }),
       update: () => ok(client, 'update', { id: id1, fields: { content: '用户正在备考 2027 年考研数学一（数一）。' }, reason: 'e2e' }),
       supersede: () => ok(client, 'supersede', { id: id1, content: '用户已放弃考研，准备直接工作。', reason: 'e2e' }),
-      merge: () => ok(client, 'merge', { ids: [id2, id2], content: '用户习惯先看思路再看步骤。', reason: 'e2e' }),
+      merge: () => ok(client, 'merge', { ids: [id2, id3], content: '用户习惯先看思路再看步骤。', reason: 'e2e' }),
       archive: () => ok(client, 'archive', { id: id2, reason: 'e2e' }),
       delete: () => ok(client, 'delete', { id: id2, reason: 'e2e' }),
       forget: () => ok(client, 'forget', { id: id2, reason: 'e2e' }),
@@ -263,7 +303,8 @@ test('回归：forget 不接受 hard（模型侧物理删除通道已关闭）',
 test('回归：/api/reads 与 /api/discarded 返回 200 且有数据', async () => {
   const { db, cleanup } = tmpDb('routes')
   const client = newClient(db)
-  await client.call('read_for_context', { query: '数学一极限题怎么复习', domain: 'study.math' })
+  const context = await client.call('read_for_context', { query: '数学一极限题怎么复习', domain: 'study.math' })
+  await client.call('record', { observation: { kind: 'read', detail: JSON.stringify(context.debug) } })
   // 造一条被丢弃的候选，让 /api/discarded 有内容
   await client.call('add', { content: '今天天气不错，适合晒被子。', type: 'episodic', subtype: 'event' })
 

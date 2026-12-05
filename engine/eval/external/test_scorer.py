@@ -16,8 +16,13 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from . import score
+from . import benchmarks, fetch, score
+from .harness import Unit, ingest
+from .reference import BM25
+from .run_lock import EvaluationBusy, evaluation_lock
 
 
 class TestBasicMetrics(unittest.TestCase):
@@ -42,6 +47,18 @@ class TestBasicMetrics(unittest.TestCase):
         # 同一个单元重复 10 次，只能算 1 个
         self.assertEqual(score.recall_at(["a"] * 10, ["a", "b"], 10), 0.5)
 
+    def test_rank_metrics_preserve_annotated_evidence_denominator(self):
+        result = score.score_case("id", "category", ["wrong", "a", "a"], ["a", "b", "a"], 3, [1, 2])
+        self.assertEqual(result.n_gold, 2)
+        self.assertEqual(result.recall, {1: 0, 2: 0.5})
+        self.assertEqual(result.all_evidence, {1: 0, 2: 0})
+        self.assertEqual(result.mrr, {1: 0, 2: 0.5})
+
+    def test_bm25_ranks_matching_units_with_stable_ties(self):
+        ranker = BM25([Unit("b", "quartz"), Unit("a", "quartz"), Unit("none", "basalt")])
+        self.assertEqual(ranker.rank("Quartz", 20), ["a", "b"])
+        self.assertEqual(ranker.rank("granite", 20), [])
+
     def test_no_gold_is_nan(self):
         v = score.recall_at(["a"], [], 5)
         self.assertNotEqual(v, v)
@@ -63,6 +80,29 @@ class TestAggregate(unittest.TestCase):
         self.assertEqual(agg["by_category"]["catB"]["recall"]["1"], 0.5)
         self.assertEqual(agg["by_category"]["catB"]["recall"]["5"], 1.0)
         self.assertEqual(agg["by_category"]["catA"]["n_cases"], 2)
+
+
+class TestRunner(unittest.TestCase):
+    def test_lock_recovers_after_release_without_unlinking(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / ".lock"
+            with evaluation_lock(path):
+                with self.assertRaises(EvaluationBusy):
+                    with evaluation_lock(path):
+                        self.fail("a second process could acquire the lock")
+            self.assertTrue(path.is_file())
+            with evaluation_lock(path):
+                self.assertTrue(path.is_file())
+            self.assertEqual(json.loads(path.read_bytes())["pid"], os.getpid())
+
+    def test_ingest_decisions_account_for_every_chunk(self):
+        engine = unittest.mock.Mock()
+        actions = ("add", "update", "supersede", "touch", "ignore")
+        engine.call.side_effect = [{"action": action, "memory": {"id": "id"}} for action in actions]
+        stats, _ = ingest(engine, [Unit(str(index), action) for index, action in enumerate(actions)])
+        self.assertEqual(stats.chunks, 5)
+        self.assertEqual([stats.added, stats.updated, stats.superseded, stats.touched, stats.ignored],
+                         [1, 1, 1, 1, 1])
 
 
 def _write(path: str, obj) -> None:
@@ -92,6 +132,13 @@ class TestEndToEndScorer(unittest.TestCase):
         }
         self.data = os.path.join(self.tmp, "locomo.json")
         _write(self.data, [conv])
+        registry = {"datasets": {"fixture": {
+            "bench": "locomo", "sha256": benchmarks.sha256_file(self.data),
+            "bytes": os.path.getsize(self.data), "url": "",
+        }}}
+        fixture = patch.object(fetch, "load_registry", return_value=registry)
+        fixture.start()
+        self.addCleanup(fixture.stop)
 
     def _predictions(self, name: str, ranked_by_case: dict) -> str:
         p = os.path.join(self.tmp, name)
@@ -135,6 +182,49 @@ class TestEndToEndScorer(unittest.TestCase):
             rc = score.main(["--bench", "locomo", "--data", self.data,
                              "--predictions", pred, "--ks", "5"])
         self.assertEqual(rc, 2)
+
+    def test_duplicate_question_is_rejected(self):
+        path = os.path.join(self.tmp, "duplicate.jsonl")
+        row = json.dumps({"case_id": "conv-1#0", "ranked": []})
+        _write(path, row + "\n" + row)
+        with self.assertRaisesRegex(ValueError, "题号重复"):
+            score.load_predictions(path)
+
+    def test_changed_dataset_is_rejected(self):
+        expected = benchmarks.sha256_file(self.data)
+        with open(self.data, "a", encoding="utf-8") as handle:
+            handle.write(" ")
+        with self.assertRaisesRegex(ValueError, expected):
+            fetch.dataset_identity(self.data, "locomo")
+
+    def test_failed_prediction_is_not_an_empty_ranking(self):
+        path = os.path.join(self.tmp, "failed.jsonl")
+        _write(path, json.dumps({"case_id": "conv-1#0", "ranked": [], "status": "failed"}))
+        with self.assertRaisesRegex(ValueError, "failed"):
+            score.load_predictions(path)
+
+    def test_coverage_and_latency_keep_unobserved_values_separate(self):
+        cases = benchmarks.load_cases("locomo", self.data)
+        rows = {"conv-1#0": {"gold_ingested": 0, "elapsed_ms": 11},
+                "conv-1#1": {"gold_ingested": 1, "elapsed_ms": 5}}
+        result = score.retrieval_observations(cases, rows)
+        self.assertEqual(result["zero_gold_ingested_questions"], 1)
+        self.assertEqual(result["ingested_gold"], 1)
+        self.assertEqual(result["annotated_gold"], 3)
+        self.assertEqual(result["search_ms"], {"observations": 2, "p50": 5, "p95": 11})
+        self.assertIsNone(score.retrieval_observations(cases, {})["zero_gold_ingested_questions"])
+
+    def test_locomo_preserves_evidence_missing_from_candidate_pool(self):
+        with open(self.data, encoding="utf-8") as handle:
+            dataset = json.load(handle)
+        dataset[0]["qa"][0]["evidence"].append("D9:9")
+        _write(self.data, dataset)
+        cases = benchmarks.load_cases("locomo", self.data)
+        self.assertEqual(cases[0].gold, ["D1:1", "D9:9"])
+        preds = {"conv-1#0": ["D1:1"], "conv-1#1": []}
+        score.validate_predictions(cases, preds)
+        self.assertEqual(score.coverage(cases, preds)["out_of_pool_evidence"], 1)
+        self.assertEqual(score.recall_at(preds["conv-1#0"], cases[0].gold, 5), 0.5)
 
 
 class TestMutationSelfCheck(unittest.TestCase):

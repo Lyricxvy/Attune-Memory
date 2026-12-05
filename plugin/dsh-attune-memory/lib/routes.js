@@ -201,6 +201,9 @@ export function registerRoutes(ctx, deps) {
         if (Object.keys(fields).length === 0) {
           return sendJson(res, 400, { ok: false, error: '没有任何要改的字段' });
         }
+        if (fields.injection_policy === 'always' && body.confirm_always !== true) {
+          return sendJson(res, 400, { ok: false, error: '请确认允许这条记忆进入每轮上下文' });
+        }
         if (fields.confidence !== undefined) fields.confidence = Number(fields.confidence);
         if (typeof fields.keywords === 'string') {
           fields.keywords = fields.keywords.split(/[,，\s]+/).filter(Boolean);
@@ -210,6 +213,7 @@ export function registerRoutes(ctx, deps) {
           fields,
           reason: body.reason || '用户在管理页修改',
         });
+        deps.onWrite?.();
         return sendJson(res, 200, { ok: true, row });
       }
 
@@ -217,13 +221,13 @@ export function registerRoutes(ctx, deps) {
         const body = await readBody(req);
         if (!body.id) return sendJson(res, 400, { ok: false, error: '缺少 id' });
         const reason = body.reason || '用户在管理页忘记';
-        if (body.hard) {
-          // 物理删除是两步：先软删（这是引擎的合法前置条件），再 purge。
-          await engine.call('forget', { id: body.id, reason });
-          await engine.call('purge', { id: body.id, reason });
+        if (body.hard === true) {
+          await engine.call('purge', { id: body.id, reason, forget_first: true });
+          deps.onWrite?.();
           return sendJson(res, 200, { ok: true, purged: true });
         }
         const row = await engine.call('forget', { id: body.id, reason });
+        deps.onWrite?.();
         return sendJson(res, 200, { ok: true, row });
       }
 
@@ -231,6 +235,7 @@ export function registerRoutes(ctx, deps) {
         const body = await readBody(req);
         if (!body.id) return sendJson(res, 400, { ok: false, error: '缺少 id' });
         const row = await engine.call('restore', { id: body.id, reason: body.reason || '用户恢复' });
+        deps.onWrite?.();
         return sendJson(res, 200, { ok: true, row });
       }
 

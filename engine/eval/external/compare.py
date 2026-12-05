@@ -24,7 +24,9 @@ import json
 import os
 
 from . import score
-from .benchmarks import load_cases
+from .benchmarks import DEFAULT_SEED, load_cases
+from .fetch import dataset_identity
+from .run import evaluation_fingerprint
 
 
 def _recall_at(sc, k: int):
@@ -42,11 +44,19 @@ def _load_run(run_dir: str) -> dict:
 
 def _compatible(a: dict, b: dict) -> list[str]:
     problems = []
-    for key in ("bench", "data_sha256", "n_cases", "k", "keywords_mode", "haystack"):
+    fingerprint = "runner_sha256" if a.get("schema_version", 1) >= 3 else "eval_sha256"
+    for key in ("bench", "schema_version", "track", "protocol", "dataset_id", "data_sha256",
+                "data_bytes", "revision",
+                "n_requested", "n_cases", "k", "keywords_mode", "haystack", "seed",
+                "candidate_sha256", fingerprint):
         if a.get(key) != b.get(key):
             problems.append(f"{key}: {a.get(key)!r} vs {b.get(key)!r}")
-    if sorted(a.get("case_ids") or []) != sorted(b.get("case_ids") or []):
-        problems.append("题目集合不同")
+    if a.get("case_ids") != b.get("case_ids"):
+        problems.append("题集或题目顺序不同")
+    if a.get("schema_version", 1) >= 3:
+        for key in ("runner_sha256", "candidate_sha256"):
+            if not a.get(key) or not b.get(key):
+                problems.append(f"缺少回放指纹 {key}")
     return problems
 
 
@@ -64,6 +74,18 @@ def main(argv: list[str] | None = None) -> int:
     base_run, new_run = _load_run(args.base), _load_run(args.new)
 
     problems = _compatible(base_run, new_run)
+    if base_run.get("bench") != args.bench:
+        problems.append("命令指定的基准与运行记录不一致")
+    if base_run.get("schema_version", 1) >= 2:
+        try:
+            identity = dataset_identity(args.data, args.bench)
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+        else:
+            if any(base_run.get(key) != identity[key] for key in ("dataset_id", "data_sha256", "data_bytes", "revision")):
+                problems.append("评分文件与运行登记不一致")
+        if not ks or min(ks) < 1 or max(ks) > base_run["k"]:
+            problems.append("评分 K 超出已保存的排名范围")
     if problems:
         print("两份运行不可比（参数/数据不一致）：")
         for line in problems:
@@ -73,16 +95,28 @@ def main(argv: list[str] | None = None) -> int:
     cases = load_cases(
         args.bench, args.data,
         n=base_run.get("n_requested"), haystack=base_run.get("haystack"),
+        seed=base_run.get("seed", DEFAULT_SEED),
     )
-    base_preds = score.load_predictions(os.path.join(args.base, "predictions.jsonl"))
-    new_preds = score.load_predictions(os.path.join(args.new, "predictions.jsonl"))
-
+    try:
+        base_rows = score.load_prediction_rows(os.path.join(args.base, "predictions.jsonl"))
+        new_rows = score.load_prediction_rows(os.path.join(args.new, "predictions.jsonl"))
+        base_preds = score.rankings(base_rows)
+        new_preds = score.rankings(new_rows)
+        strict = base_run.get("schema_version", 1) >= 2
+        score.validate_predictions(cases, base_preds, require_all=strict)
+        score.validate_predictions(cases, new_preds, require_all=strict)
+        if strict and base_run["case_ids"] != [case.case_id for case in cases]:
+            raise ValueError("评分题集与运行记录不一致")
+    except (OSError, ValueError) as exc:
+        print(f"两份运行不可比：{exc}")
+        return 2
+    eligible = [c for c in cases if c.gold and not getattr(c, "meta", {}).get("abstention")]
     both = {
-        c.case_id for c in cases
-        if c.gold and c.case_id in base_preds and c.case_id in new_preds
+        c.case_id for c in eligible
+        if c.case_id in base_preds and c.case_id in new_preds
     }
 
-    def _score(run_dir: str, preds: dict) -> list:
+    def _score(preds: dict) -> list:
         out = []
         for c in cases:
             if c.case_id not in both:
@@ -92,12 +126,12 @@ def main(argv: list[str] | None = None) -> int:
             ))
         return out
 
-    base_scores = _score(args.base, base_preds)
-    new_scores = _score(args.new, new_preds)
+    base_scores = _score(base_preds)
+    new_scores = _score(new_preds)
     base_by = {s.case_id: s for s in base_scores}
     new_by = {s.case_id: s for s in new_scores}
 
-    all_ids = [c.case_id for c in cases if c.gold]
+    all_ids = [c.case_id for c in eligible]
     missing = [cid for cid in all_ids if cid not in both]
     compared = [cid for cid in all_ids if cid in both]
 
@@ -110,7 +144,8 @@ def main(argv: list[str] | None = None) -> int:
             n = _recall_at(new_by[cid], k)
             row[f"base@{k}"] = b
             row[f"new@{k}"] = n
-        top_k = str(ks[-1])  # 逐题归类用本次比较的最大 K，不要写死 20
+        row["base_gold_ingested"] = base_rows[cid].get("gold_ingested")
+        row["new_gold_ingested"] = new_rows[cid].get("gold_ingested")
         b20, n20 = _recall_at(base_by[cid], ks[-1]), _recall_at(new_by[cid], ks[-1])
         if b20 is None or n20 is None:
             same.append(cid)
@@ -124,14 +159,30 @@ def main(argv: list[str] | None = None) -> int:
 
     base_overall = score.aggregate(base_scores, ks)["overall"]
     new_overall = score.aggregate(new_scores, ks)["overall"]
+    diagnostic = score.diagnostic_ks(base_overall, ks) if strict else []
+    jobs_by_run = [{run.get("jobs"), *(resume["jobs"] for resume in run.get("resumes", []))}
+                   for run in (base_run, new_run)]
 
     summary = {
         "status": "UNVERIFIED",
         "bench": args.bench,
         "data_sha256": base_run.get("data_sha256"),
+        "scorer_sha256": evaluation_fingerprint("scoring"),
+        "runner_sha256": base_run.get("runner_sha256", base_run.get("eval_sha256")),
+        "fingerprint_scheme": (
+            "runner-files-v3" if base_run.get("schema_version", 1) >= 3
+            else "legacy-eval-directory" if base_run.get("eval_sha256")
+            else None
+        ),
         "engine_sha256": {"base": base_run.get("engine_sha256"), "new": new_run.get("engine_sha256")},
         "n_compared": len(compared),
         "n_missing": len(missing),
+        "coverage": {"base": score.coverage(cases, base_preds), "new": score.coverage(cases, new_preds)},
+        "observations": {"base": score.retrieval_observations(cases, base_rows),
+                         "new": score.retrieval_observations(cases, new_rows)},
+        "same_serial_job_settings": jobs_by_run == [{1}, {1}],
+        "protocol": base_run.get("protocol"),
+        "diagnostic_ks": diagnostic,
         "missing": missing,
         "overall": {
             f"@{k}": {
@@ -175,18 +226,23 @@ def main(argv: list[str] | None = None) -> int:
             for cid in worse:
                 b = _recall_at(base_by[cid], ks[-1])
                 n = _recall_at(new_by[cid], ks[-1])
-                print(f"  - {cid}: @20 {b:.3f} → {n:.3f}")
+                print(f"  - {cid}: @{ks[-1]} {b:.3f} → {n:.3f}")
+        if diagnostic:
+            print(f"仅供诊断的 K：{diagnostic}，随机召回达到 20%。")
         if len(compared) < 50:
-            print("\n样本 <50 题：只能当方向性证据，不能当结论（置信区间 ±10pp 量级）。")
+            print("\n样本 <50 题，仅作方向性诊断。")
         degraded = any(
-            (summary["overall"][f"@{k}"]["delta"] or 0) < 0 for k in ks
+            (summary["overall"][f"@{k}"]["delta"] or 0) < 0 for k in ks if k not in diagnostic
         )
         enough = len(compared) >= max(5, int(0.8 * len(all_ids)))
         if not enough:
             print(f"\n判定：样本不足（{len(compared)}/{len(all_ids)} 题有双方预测），"
                   f"不做劣化判定。等两份运行都跑完再比。")
             return 3
-        print("\n判定：" + ("新版存在劣化，需逐题解释后再谈通过。" if degraded else "不劣化。"))
+        if base_run.get("protocol") == "diagnostic" or len(diagnostic) == len(ks):
+            print("\n该配对仅作诊断。")
+        else:
+            print("\n判定：" + ("新版存在劣化，需逐题解释后再谈通过。" if degraded else "不劣化。"))
     return 0
 
 

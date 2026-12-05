@@ -19,6 +19,34 @@ class Base(unittest.TestCase):
 
 
 class TestSlotExclusivity(Base):
+    def test_key_value_correction_beats_keyword_and_normalized_equivalence(self) -> None:
+        samples = (
+            ("用户每天学 3 小时数学", "用户每天学 8 小时数学"),
+            ("用户的端口是 8080", "用户的端口是 9000"),
+            ("用户每天学 3.5 小时数学", "用户每天学 35 小时数学"),
+            ("工具版本为 v1.23", "工具版本为 v12.3"),
+        )
+        for old_content, new_content in samples:
+            with self.subTest(old=old_content, new=new_content), Memory() as mem:
+                args = dict(type="domain", subtype="fact", domain_key="example",
+                            explicit=True, confidence=0.95)
+                old = mem.add(old_content, **args)["memory"]
+                before = mem.preview(new_content, **args)
+                self.assertEqual(before["would"], "supersede")
+                self.assertEqual([item["memory"]["id"] for item in before["conflicts"]], [old["id"]])
+                self.assertFalse(before["duplicates"])
+                self.assertEqual(mem.get(old["id"])["status"], "active")
+                updated = mem.add(new_content, **args)
+                self.assertEqual(updated["action"], "supersede")
+                self.assertEqual(updated["memory"]["content"], new_content)
+                self.assertEqual(mem.get(old["id"])["status"], "superseded")
+                self.assertEqual(mem.add(new_content, **args)["action"], "touch")
+
+    def test_spacing_around_the_same_number_keeps_equivalence(self) -> None:
+        self.add("用户每天学 3 小时数学", "domain", "fact", domain_key="study")
+        same = self.add("用户每天学3小时数学", "domain", "fact", domain_key="study")
+        self.assertEqual(same["action"], "touch")
+
     def test_same_subject_scores_are_not_exclusive(self) -> None:
         """R-4.1.2：数学 120 与英语 120 是两条事实，不该互相取代。"""
         a = self.add("用户数学考了 120 分", "domain", "fact", domain_key="study")

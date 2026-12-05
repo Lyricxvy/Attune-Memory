@@ -50,6 +50,10 @@ MAX_POSTING = 5000
 # df 超过这个数就不走倒排链，改走"最近优先"扫描（见 near_keywords）。
 COMMON_DF = 200
 
+# 索引构建版本独立于主表 schema；索引格式或分词规则变化时递增。
+INDEX_BUILD_KEY = "gram_index_version"
+INDEX_BUILD_VERSION = "1"
+
 
 class InvariantError(ValueError):
     """违反 P2 §7 的不变式（或调用了非法状态转移）。"""
@@ -174,6 +178,8 @@ class Store:
         exclude_id: str | None = None,
         user_id: str = "default",
         limit: int | None = None,
+        scope: str | None = None,
+        task_key: str | None = None,
     ) -> list[dict]:
         """同槽位 + active 的条目（P3 §2.2 的槽位定义）。
 
@@ -186,6 +192,9 @@ class Store:
             " AND type=? AND subtype=? AND domain_key IS ?"
         )
         args: list[Any] = [user_id, subject_type, type, subtype, domain_key]
+        scope_sql, scope_args = self._slot_scope_filter(scope, task_key)
+        sql += scope_sql
+        args.extend(scope_args)
         if subject_name is None:
             sql += " AND subject_name IS NULL"
         else:
@@ -209,6 +218,8 @@ class Store:
         subtype: str,
         domain_key: str | None,
         user_id: str = "default",
+        scope: str | None = None,
+        task_key: str | None = None,
     ) -> int:
         """同槽位 active 的总条数（不用把行读出来，O(log n)）。"""
         sql = (
@@ -216,10 +227,24 @@ class Store:
             " AND status='active' AND type=? AND subtype=? AND domain_key IS ?"
         )
         args: list[Any] = [user_id, subject_type, type, subtype, domain_key]
+        scope_sql, scope_args = self._slot_scope_filter(scope, task_key)
+        sql += scope_sql
+        args.extend(scope_args)
         sql += " AND subject_name IS NULL" if subject_name is None else " AND subject_name=?"
         if subject_name is not None:
             args.append(subject_name)
         return int(self.conn.execute(sql, args).fetchone()["n"])
+
+    @staticmethod
+    def _slot_scope_filter(scope: str | None, task_key: str | None) -> tuple[str, list]:
+        if scope == "task":
+            if not task_key:
+                return " AND 0", []
+            return (" AND scope='task' AND CASE WHEN json_valid(metadata)"
+                    " THEN json_extract(metadata, '$.task_key') END = ?", [task_key])
+        if scope is None:
+            return " AND scope<>'task'", []
+        return " AND scope=?", [scope]
 
     def _index_terms(self, row: dict) -> set[str]:
         """一条记忆的索引项：keywords 与正文的二元组（normalized 后的）。"""
@@ -279,19 +304,30 @@ class Store:
         with self.tx():
             self.conn.execute("DELETE FROM memory_gram")
             self.conn.execute("DELETE FROM memory_gram_df")
-            ids = [r["id"] for r in self.conn.execute("SELECT id FROM memories").fetchall()]
-            for memory_id in ids:
-                self._reindex(memory_id)
-        return len(self.conn.execute("SELECT 1 FROM memory_gram").fetchall())
+            rows = self.conn.execute("SELECT id, user_id, keywords, content FROM memories")
+            postings = (
+                (gram, row["id"], row["user_id"])
+                for row in rows
+                for gram in self._index_terms(dict(row))
+            )
+            inserted = self.conn.executemany(
+                "INSERT INTO memory_gram(gram, memory_id, user_id) VALUES (?,?,?)", postings
+            ).rowcount
+            self.conn.execute(
+                "INSERT INTO memory_gram_df(gram, df) SELECT gram, count(*) FROM memory_gram GROUP BY gram"
+            )
+            self.meta_set(INDEX_BUILD_KEY, INDEX_BUILD_VERSION)
+        return inserted
 
     def ensure_gram_df(self) -> bool:
-        """老库（v4 之前）没有 df 表时补一次重建；已就绪时是 O(1)。"""
-        if self.conn.execute("SELECT 1 FROM memory_gram_df LIMIT 1").fetchone() is not None:
+        """旧库的空索引与部分索引均需重建一次；正常打开只查询版本键。"""
+        if self.meta_get(INDEX_BUILD_KEY) == INDEX_BUILD_VERSION:
             return False
-        if self.conn.execute("SELECT 1 FROM memory_gram LIMIT 1").fetchone() is None:
-            return False
-        self.rebuild_index()
-        return True
+        with self.tx():
+            if self.meta_get(INDEX_BUILD_KEY) == INDEX_BUILD_VERSION:
+                return False
+            self.rebuild_index()
+            return True
 
     def gram_df_map(self, grams_list: Iterable[str]) -> dict[str, int]:
         """批量取二元组的 df（行数）。缺省视为 0（没进过倒排）。"""
@@ -331,24 +367,29 @@ class Store:
         all_grams = sorted({g for _t, gs in per_term for g in gs})
         df = self.gram_df_map(all_grams)
         wanted = {g for g in all_grams if 0 < df.get(g, 0) <= max_df}
+        # 即使每个 gram 都很常见，也保留完整词的一条倒排入口。
+        for _, term_grams in per_term:
+            if term_grams and all(df.get(g, 0) > 0 for g in term_grams):
+                wanted.add(min(term_grams, key=lambda gram: (df[gram], gram)))
         if not wanted:
             return []
         grams_list = sorted(wanted)
         holes = ",".join("?" * len(grams_list))
-        sql = (
-            "SELECT memory_id, COUNT(DISTINCT gram) AS c FROM memory_gram "
-            f"WHERE user_id = ? AND gram IN ({holes}) "
-            "GROUP BY memory_id ORDER BY c DESC, memory_id DESC LIMIT ?"
-        )
-        ids = [
-            r["memory_id"]
-            for r in self.conn.execute(sql, (user_id, *grams_list, int(limit))).fetchall()
-        ]
-        if not ids:
+        allowed = tuple(statuses)
+        if not allowed:
             return []
-        allowed = set(statuses)
-        by_id = {m["id"]: m for m in self.get_many(ids) if m["status"] in allowed}
-        return [by_id[i] for i in ids if i in by_id]
+        status_params = ",".join("?" * len(allowed))
+        sql = (
+            "WITH overlap AS (SELECT memory_id, COUNT(*) AS grams FROM memory_gram "
+            f"WHERE user_id=? AND gram IN ({holes}) GROUP BY memory_id) "
+            "SELECT m.* FROM overlap JOIN memories AS m ON m.id=overlap.memory_id "
+            f"WHERE m.status IN ({status_params}) "
+            "ORDER BY (SELECT COALESCE(SUM(length(value)), 0) FROM json_each(?) "
+            "WHERE instr(lower(m.keywords), value) OR instr(lower(m.content), value)) DESC, "
+            "overlap.grams DESC, m.id DESC LIMIT ?"
+        )
+        args = (user_id, *grams_list, *allowed, json.dumps([term.lower() for term in terms]), int(limit))
+        return [row_to_dict(row) for row in self.conn.execute(sql, args)]
 
     def near_keywords(
         self, terms: list[str], *, limit: int = 20, exclude_id: str | None = None,
@@ -365,7 +406,6 @@ class Store:
         if not terms:
             return []
 
-        self.ensure_gram_df()
         # 每个 term 只用"df 最小的那个二元组"作入口（见上方注释），并且**在 SQL 里
         # 就地做 instr 子串校验**：不要先把候选 id 拉成 Python 集合再回表——那样
         # 公共二元组的倒排链会把几百上千个 id 拽回来，每次写入都要扫一遍。
@@ -663,6 +703,14 @@ class Store:
                 (kind, kind, int(keep)),
             )
         return cur.rowcount
+
+    def expire_observations(self, kind: str, *, keep_days: int, now: str) -> int:
+        with self.tx():
+            cursor = self.conn.execute(
+                "DELETE FROM memory_observation WHERE kind=? AND julianday(at) < julianday(?) - ?",
+                (kind, now, keep_days),
+            )
+        return cursor.rowcount
 
     def purge_observations(self, kind: str | None = None) -> int:
         with self.tx():

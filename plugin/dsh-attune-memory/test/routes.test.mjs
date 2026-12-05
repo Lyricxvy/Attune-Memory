@@ -96,13 +96,13 @@ try {
 
   // --- seed two rows through the same endpoint the tools use
   const added1 = await engine.call("add", {
-    content: "用户叫李四，正在备考 2027 年考研。",
+    content: "用户叫样例用户甲，正在备考 2027 年考研。",
     type: "profile",
     subtype: "identity",
     importance: "key",
     injection_policy: "always",
     confidence: 0.95,
-    keywords: ["李四", "考研"]
+    keywords: ["样例用户甲", "考研"]
   });
   assert.equal(added1.action, "add", "first add");
   const id1 = added1.memory.id;
@@ -154,15 +154,18 @@ try {
   assert.ok(detail.relations ?? detail.related, "explain carries relations");
 
   // --- update (panel save): content + importance + keywords + reason
+  const unconfirmed = await call("POST", "/api/update", { id: id1, injection_policy: "always" });
+  assert.equal(unconfirmed.statusCode, 400, "always requires explicit confirmation");
   const updated = await call("POST", "/api/update", {
     id: id1,
-    content: "用户叫李四，正在准备 2027 年研究生入学考试。",
+    content: "用户叫样例用户甲，正在准备 2027 年研究生入学考试。",
     importance: "key",
     injection_policy: "always",
+    confirm_always: true,
     scope: "global",
     confidence: 0.9,
     subtype: "identity",
-    keywords: "李四, 考研, 2027",
+    keywords: "样例用户甲, 考研, 2027",
     reason: "测试：改措辞"
   });
   assert.equal(updated.statusCode, 200, "update status");
@@ -173,7 +176,7 @@ try {
   const kw = Array.isArray(updated.json.row.keywords)
     ? updated.json.row.keywords
     : String(updated.json.row.keywords).split(/\s+/);
-  assert.deepEqual(kw.filter(Boolean), ["李四", "考研", "2027"], "keywords parsed from the comma string");
+  assert.deepEqual(kw.filter(Boolean), ["样例用户甲", "考研", "2027"], "keywords parsed from the comma string");
 
   const afterUpdate = await call("GET", `/api/explain?id=${encodeURIComponent(id1)}`);
   assert.ok(afterUpdate.json.explain.versions.length >= 1, "the change left a version");

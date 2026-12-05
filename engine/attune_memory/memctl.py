@@ -266,8 +266,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "forget":
             try:
                 if args.hard:
-                    mem.forget(args.id, reason=args.reason)
-                    mem.purge(args.id, reason=args.reason)
+                    mem.purge(args.id, reason=args.reason, forget_first=True)
                     print(f"已物理删除 {args.id}（不可恢复）")
                 else:
                     row = mem.forget(args.id, reason=args.reason)

@@ -77,4 +77,35 @@ const output = await probeTools.find((tool) => tool.name === 'memory_probe').exe
 assert.match(String(output), /引擎契约：unavailable/, 'probe 应报告契约状态')
 assert.match(String(output), /写操作已禁用/, '契约异常时要提示写操作已禁用')
 
-console.log('tools.test.mjs: 7 组断言全部通过')
+const explanation = fakeEngine({
+  current: { content: '合成事实', status: 'active' },
+  related: {
+    superseded_by: { id: 'm-new', metadata: { privateField: 'hidden' } },
+    supersedes: [{ id: 'm-old' }, null],
+    merged_from: [{ id: 'm-a' }, { id: 'm-b' }],
+  },
+})
+const detail = await finds(buildTools(explanation), 'memory_explain').execute({ id: 'm-current' })
+assert.match(detail, /^已被取代为：m-new$/m)
+assert.match(detail, /^取代了：m-old$/m)
+assert.match(detail, /^合并自：m-a, m-b$/m)
+assert.doesNotMatch(detail, /\[object Object\]|privateField|hidden/)
+
+const empty = fakeEngine({ current: { content: '合成事实', status: 'active' }, related: { supersedes: [], merged_from: [] } })
+const emptyDetail = await finds(buildTools(empty), 'memory_explain').execute({ id: 'm-current' })
+assert.doesNotMatch(emptyDetail, /已被取代为|取代了|合并自/)
+
+const searchEngine = fakeEngine([])
+const search = finds(buildTools(searchEngine, {
+  taskKey: (execution) => execution?.session && `session:${execution.session.id}`,
+}), 'memory_search')
+await search.execute({ query: '模拟实验' }, { session: { id: 'one' } })
+await search.execute({ query: '模拟实验' }, { session: { id: 'two' } })
+await search.execute({ query: '模拟实验' })
+assert.deepEqual(searchEngine.calls, [
+  ['search', { query: '模拟实验', task_key: 'session:one' }],
+  ['search', { query: '模拟实验', task_key: 'session:two' }],
+  ['search', { query: '模拟实验' }],
+])
+
+console.log('tools.test.mjs: 9 组断言全部通过')

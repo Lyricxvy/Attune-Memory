@@ -152,13 +152,13 @@ const detailRow = {
   subject_type: "user",
   subject_name: null,
   domain_key: null,
-  content: "用户叫李四，正在备考 2027 年考研。",
+  content: "用户叫样例用户甲，正在备考 2027 年考研。",
   status: "active",
   importance: "key",
   injection_policy: "always",
   scope: "global",
   confidence: 0.95,
-  keywords: ["李四", "考研"],
+  keywords: ["样例用户甲", "考研"],
   created_at: "2026-11-14T02:00:00Z",
   updated_at: "2026-11-14T03:00:00Z"
 };
@@ -174,8 +174,8 @@ const detailPayload = {
       {
         at: "2026-11-14T03:00:00Z",
         reason: "测试：改措辞",
-        from: "用户叫李四，正在备考 2027 年考研。",
-        to: "用户叫李四，正在准备 2027 年研究生入学考试。"
+        from: "用户叫样例用户甲，正在备考 2027 年考研。",
+        to: "用户叫样例用户甲，正在准备 2027 年研究生入学考试。"
       }
     ],
     related: { superseded_by: null, supersedes: null, merged_from: [], same_slot_active: [] }
@@ -187,9 +187,9 @@ const detailBag = collect(
   { texts: [], tags: [], values: [], placeholders: [], titles: [] }
 );
 const detailText = detailBag.texts.join("");
-assert.ok(detailBag.values.some((value) => value.includes("李四")), "the content textarea is filled from the row");
+assert.ok(detailBag.values.some((value) => value.includes("样例用户甲")), "the content textarea is filled from the row");
 assert.ok(detailText.includes("首轮自述"), "timeline reason is on screen");
-assert.ok(detailBag.values.some((value) => value.includes("李四")), "textarea carries the stored content");
+assert.ok(detailBag.values.some((value) => value.includes("样例用户甲")), "textarea carries the stored content");
 assert.ok(detailText.includes("忘记"), "forget action");
 assert.ok(detailText.includes("物理删除"), "hard delete stays available behind confirmation");
 

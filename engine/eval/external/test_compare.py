@@ -91,6 +91,12 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("不做劣化判定", out)
 
+    def test_rejects_incompatible_seed_or_harness(self) -> None:
+        base = dict(seed=11, eval_sha256="original")
+        self.assertEqual(compare._compatible(base, base), [])
+        for changed in (dict(seed=15), dict(eval_sha256="new")):
+            self.assertTrue(compare._compatible(base, base | changed))
+
     def test_degradation_detected(self) -> None:
         # 判定门要求至少 5 题（样本太少时只报"不足"，不报"劣化"），
         # 所以这里造 6 题，才能走到劣化分支。

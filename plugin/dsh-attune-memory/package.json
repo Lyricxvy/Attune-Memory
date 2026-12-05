@@ -1,6 +1,6 @@
 {
   "name": "dsh-attune-memory",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Long-term memory for DeepSeek Harness: a SQLite user model maintained through an out-of-process engine.",
   "type": "module",
   "main": "lib/index.js",

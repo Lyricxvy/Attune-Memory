@@ -888,7 +888,7 @@ class TestObservability(Base):
         self.assertEqual(counters.get("op_add"), 1)
         # 注意：V1 是纯词法检索，"数学一极限"这种没有停用字分隔的连写串切不出来，
         # 必须用带分隔的写法（"的"是切分点）才能命中。这是已知边界，不是 bug。
-        self.assertGreaterEqual(len(self.mem.search("数学一的极限题")), 1)
+        self.assertGreaterEqual(len(self.mem.search("数学一的极限题", count_use=True)), 1)
         counters = self.mem.telemetry()["counters"]
         self.assertGreaterEqual(counters.get("search_candidates", 0), 1)
         self.assertGreaterEqual(counters.get("search_hits", 0), 1)
@@ -906,17 +906,19 @@ class TestObservability(Base):
         out = self.mem.read_for_context("数学一极限题怎么突破？", domain="study.math")
         self.assertIn("candidates", out["debug"])
         self.assertGreaterEqual(out["debug"]["hits"], 1)
+        self.assertEqual(self.mem.reads(limit=1), [])
+        self.mem.record(observation={"kind": "read", "detail": json.dumps(out["debug"])})
         reads = self.mem.reads(limit=1)
         self.assertEqual(len(reads), 1)
-        self.assertIn("数学一", reads[0]["query"])
+        self.assertIsNone(reads[0]["query"])
         self.assertIn("candidates", reads[0])
 
     def test_read_log_is_trimmed(self):
         from attune_memory.read import READ_LOG_KEEP
         self.mem.add("用户做数学一极限题总卡在变形方向。", "profile", "skill", confidence=0.9)
-        for i in range(READ_LOG_KEEP + 5):
-            self.mem.read_for_context(f"数学一极限题第{i}次", domain="study.math")
-        self.assertLessEqual(len(self.mem.reads(limit=1000)), READ_LOG_KEEP)
+        for _ in range(READ_LOG_KEEP + 5):
+            self.mem.record(observation={"kind": "read", "detail": "{}"})
+        self.assertEqual(len(self.mem.reads(limit=1000)), READ_LOG_KEEP)
 
     def test_discard_log_does_not_grow_without_bound_and_can_be_purged(self):
         self.mem.add("刚吃完午饭，有点困。", "episodic", "event")

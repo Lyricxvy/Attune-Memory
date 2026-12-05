@@ -178,14 +178,19 @@ async function main() {
   const hEngine = fakeEngine()
   const hRecall = new Recall({ engine: hEngine, log: {} })
   await hRecall.refresh()
-  hRecall.noteTurn(1)
-  assert.match(hRecall.manual, /memory_search/, '第 1 轮应带自愈指令')
-  hRecall.noteTurn(2)
-  assert.doesNotMatch(hRecall.manual, /memory_search/, '第 2 轮不应重复')
-  hRecall.noteTurn(5)
-  assert.doesNotMatch(hRecall.manual, /memory_search/, '第 5 轮仍不应重复')
-  hRecall.noteTurn(6)
-  assert.match(hRecall.manual, /memory_search/, '第 6 轮（间隔 5 轮）应再次出现')
+  hRecall.noteTurn('one')
+  assert.match(hRecall.manualFor('one'), /memory_search/, '第 1 轮应带自愈指令')
+  hRecall.noteTurn('one')
+  assert.doesNotMatch(hRecall.manualFor('one'), /memory_search/, '第 2 轮不应重复')
+  hRecall.noteTurn('two')
+  assert.match(hRecall.manualFor('two'), /memory_search/, '另一个会话的首轮独立计数')
+  assert.doesNotMatch(hRecall.manualFor('one'), /memory_search/, '其他会话推进不影响本会话')
+  for (let i = 0; i < 3; i++) hRecall.noteTurn('one')
+  assert.doesNotMatch(hRecall.manualFor('one'), /memory_search/, '第 5 轮仍不应重复')
+  hRecall.noteTurn('one')
+  assert.match(hRecall.manualFor('one'), /memory_search/, '第 6 轮应再次出现')
+  hRecall.forgetSession('two')
+  assert.doesNotMatch(hRecall.manualFor('two'), /memory_search/, '清理会话时清理自愈时钟')
 
   // 空库时不该提醒自愈：让模型白搜一次没有意义
   const emptyHeal = new Recall({
@@ -193,8 +198,24 @@ async function main() {
     log: {},
   })
   await emptyHeal.refresh()
-  emptyHeal.noteTurn(1)
-  assert.doesNotMatch(emptyHeal.manual, /memory_search/, '空库不提醒')
+  emptyHeal.noteTurn('one')
+  assert.doesNotMatch(emptyHeal.manualFor('one'), /memory_search/, '空库不提醒')
+
+  const pending = []
+  const concurrentRecall = new Recall({ engine: {
+    call: () => new Promise((resolve) => pending.push(resolve)),
+  }, log: {} })
+  const beforeWrite = concurrentRecall.refresh()
+  assert.equal(concurrentRecall.refresh(), beforeWrite, '同一轮并发装配只请求一次')
+  const afterWrite = concurrentRecall.refresh({ afterWrite: true })
+  assert.equal(concurrentRecall.refresh(), afterWrite, '写入后续请求使用新读取')
+  await Promise.resolve()
+  assert.equal(pending.length, 2)
+  pending[1]({ stable: { text: '' } })
+  assert.equal(await afterWrite, true)
+  pending[0]({ stable: { text: '撤销前的常驻内容' } })
+  assert.equal(await beforeWrite, false)
+  assert.equal(concurrentRecall.stableText, '')
 
   console.log('recall.test.mjs: 12 组断言全部通过')
 }

@@ -8,18 +8,19 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Iterable
+from functools import cache
+from typing import Any, Callable, Iterable
 
 from . import const
 from .store import Store
-from .text import bigrams, match_vocabulary, normalize, segments, split_keywords
-from .util import days_between, now_iso
+from .text import bigrams, fact_text, match_vocabulary, normalize, segments, split_keywords
+from .util import days_between, now_iso, parse_iso
 
 # 关键值 =（属性名, 取值）。只比"同一个属性"才谈得上冲突：
 # "每天学 3 小时" 与 "数学 120 分" 数值不同，但不是同一属性，不能判互斥。
 _KEY_VALUE_PATTERNS = (
     # (属性名, 正则, 取哪一组；0=整体)
-    ("版本", re.compile(r"\b\d+\.\d+(?:\.\d+)?\b"), 0),
+    ("版本", re.compile(r"(?<![a-z0-9])v?(\d+\.\d+(?:\.\d+)?)(?![a-z0-9])"), 1),
     ("路径", re.compile(r"[a-z]:\\[^\s，。；;]+"), 0),
     ("端口", re.compile(r"端口\s*(?:是|为|[:：])?\s*(\d{2,5})"), 1),
     ("数值", re.compile(
@@ -46,9 +47,20 @@ def key_values(text: str) -> dict[str, str]:
             value = m.group(group).strip()
             if name == "分数":
                 out[f"分数:{m.group(1)}"] = value
+            elif name == "数值":
+                out.setdefault(name, re.sub(r"\s+", "", value))
             else:
                 out.setdefault(name, value)
     return out
+
+
+def _key_values_conflict(
+    a: str, b: str, parse_values: Callable[[str], dict[str, str]] = key_values,
+) -> bool:
+    if a == b:
+        return False
+    ka, kb = parse_values(a), parse_values(b)
+    return any(ka[name] != kb[name] for name in ka.keys() & kb.keys())
 
 
 def domain_match(memory_domain: str | None, current: str | None) -> float:
@@ -77,7 +89,17 @@ def freshness(memory: dict, now: str) -> float:
 
 def is_expired(memory: dict, now: str) -> bool:
     vu = memory.get("valid_until")
-    return bool(vu) and vu <= now
+    return bool(vu) and _compare_iso(vu, now) <= 0
+
+
+def _compare_iso(a: str, b: str) -> int:
+    if len(a) == len(b) == 24 and a.endswith("Z") and b.endswith("Z"):
+        return (a > b) - (a < b)
+    try:
+        left, right = parse_iso(a), parse_iso(b)
+    except (TypeError, ValueError, OverflowError):
+        return (a > b) - (a < b)
+    return (left > right) - (left < right)
 
 
 def _term_in_content(term: str, content: str) -> bool:
@@ -100,8 +122,9 @@ def relevance(query_terms_a: list[str], query_terms_b: list[str], memory: dict) 
     """
     raw = 0.0
     hits: list[str] = []
-    kws = set(split_keywords(memory.get("keywords")))
-    content = normalize(memory.get("content") or "")
+    kws = {normalize(keyword) for keyword in split_keywords(memory.get("keywords"))}
+    raw_content = (memory.get("content") or "").lower()
+    content = normalize(raw_content)
     for t in query_terms_a:
         # 词表路必须逐条校验：match_vocabulary 给的是**全库**出现过的查询词，
         # 不校验就变成"每条记忆都 +同样长度的分"，relevance 与记忆内容无关，
@@ -110,9 +133,10 @@ def relevance(query_terms_a: list[str], query_terms_b: list[str], memory: dict) 
             raw += len(t)
             hits.append(t)
     for t in query_terms_b:
-        if t in kws:
+        if normalize(t) in kws:
             continue  # 已被词表路计过
-        if _term_in_content(t, content):
+        searchable = raw_content if re.fullmatch(r"[a-z0-9_.+#-]+", t) else content
+        if _term_in_content(t, searchable):
             raw += 0.75 * len(t)
             hits.append(t)
     # R2：中文二元组兜底。词表与片段都没命中时，用"查询里的二元组有多少出现在正文里"
@@ -130,7 +154,10 @@ def relevance(query_terms_a: list[str], query_terms_b: list[str], memory: dict) 
     return rel, hits
 
 
-def conflict_penalty(memory: dict, siblings: list[dict], now: str) -> tuple[float, str | None]:
+def conflict_penalty(
+    memory: dict, siblings: list[dict], now: str,
+    parse_values: Callable[[str], dict[str, str]] = key_values,
+) -> tuple[float, str | None]:
     """同槽位还有别的 active 且互斥 → 0.7；过期/被取代但被显式查询 → 0.5。"""
     if memory["status"] == "superseded":
         return 0.5, "已过时（被取代）"
@@ -139,26 +166,51 @@ def conflict_penalty(memory: dict, siblings: list[dict], now: str) -> tuple[floa
     for other in siblings:
         if other["id"] == memory["id"]:
             continue
-        if _exclusive(memory, other):
+        if _exclusive(memory, other, parse_values):
             return 0.7, f"与 {other['id']} 存在矛盾记录"
     return 1.0, None
 
 
-def _exclusive(a: dict, b: dict) -> bool:
-    """互斥判定：命中极性词对，或两边都有关键值且完全不重合。"""
+def _exclusive(
+    a: dict, b: dict, parse_values: Callable[[str], dict[str, str]] = key_values,
+) -> bool:
+    """互斥判定：同一对象的极性相反，或同名关键值发生变化。"""
     ta, tb = a.get("content") or "", b.get("content") or ""
     for pos, neg in const.POLARITY_PAIRS:
-        a_pos, a_neg = pos in ta, neg in ta
-        b_pos, b_neg = pos in tb, neg in tb
-        if (a_pos and b_neg) or (a_neg and b_pos):
+        if not ((pos in ta and neg in tb) or (pos in tb and neg in ta)):
+            continue
+        positive = re.compile(f"{re.escape(neg)}|{re.escape(pos)}")
+        left, right = _polarity_targets(ta, positive, pos), _polarity_targets(tb, positive, pos)
+        if (left[0] & right[1]) or (left[1] & right[0]):
             return True
-    ka, kb = key_values(ta), key_values(tb)
     # 只比同名属性：都提到"端口"且取值不同 → 冲突；一个说"3 小时"、另一个说"120 分"
     # 不是同一属性，不能判互斥（旧实现"完全不重合即互斥"会把它们判成矛盾）。
-    for name in set(ka) & set(kb):
-        if ka[name] != kb[name]:
-            return True
-    return False
+    return _key_values_conflict(ta, tb, parse_values)
+
+
+def _polarity_targets(text: str, pattern: re.Pattern, positive: str) -> tuple[set[str], set[str]]:
+    targets: tuple[set[str], set[str]] = (set(), set())
+    for clause in re.split(r"[，。；、,;!?！？]", text):
+        for match in pattern.finditer(clause):
+            tail = normalize(clause[match.end():].removesuffix("了"))
+            if positive == "考" and tail == "研":
+                targets[match.group() != positive].add(tail)
+                continue
+            if positive == "考" and tail.startswith("研数学"):
+                tail = tail.removeprefix("研")
+            if len(tail) >= 2:
+                targets[match.group() != positive].add(tail)
+            elif not tail:
+                head = normalize(clause[:match.start()])
+                if len(head) >= 2:
+                    targets[match.group() != positive].add(head)
+    return targets
+
+
+def _slot_key(row: dict) -> tuple:
+    return (row["subject_type"], row["subject_name"], row["type"], row["subtype"],
+            row["domain_key"], row["scope"],
+            (row.get("metadata") or {}).get("task_key") if row["scope"] == "task" else None)
 
 
 def _drop(dropped: list[dict] | None, memory: dict, why: str) -> None:
@@ -230,14 +282,18 @@ def build_candidates(
             _drop(dropped, m, "已被纠正（原记录本身就是错的）")
             continue
         if asof is not None:
-            if (m.get("valid_from") or "") > asof:
+            start = m.get("valid_from")
+            if start and _compare_iso(start, asof) > 0:
                 _drop(dropped, m, f"在 {asof} 时还不存在")
                 continue
             until = m.get("valid_until")
-            if until is not None and until <= asof:
+            if until is not None and _compare_iso(until, asof) <= 0:
                 _drop(dropped, m, f"在 {asof} 时已经失效")
                 continue
-        if m["status"] == "active" and not include_expired and is_expired(m, now):
+        if asof is None and m.get("valid_from") and _compare_iso(m["valid_from"], now) > 0:
+            _drop(dropped, m, "仍未生效")
+            continue
+        if asof is None and m["status"] == "active" and not include_expired and is_expired(m, now):
             _drop(dropped, m, "已过期")
             continue
         if pol is not None and m["injection_policy"] not in pol:
@@ -302,14 +358,16 @@ def stage_ranking(
     now: str,
 ) -> list[dict]:
     """② 排序：六因子相乘。这里只决定顺序，不做淘汰。"""
+    # 同一槽位内会多次比较同一段正文。解析结果只保留到本次排序结束。
+    parse_values = cache(key_values)
     scored: list[dict] = []
     for m, rel, hits in eligible:
         conf = float(m["confidence"])
         imp = const.IMPORTANCE_VALUE[m["importance"]]
         fresh = freshness(m, now)
         ctx = domain_match(m["domain_key"], domain)
-        siblings = slots[(m["subject_type"], m["subject_name"], m["type"], m["subtype"], m["domain_key"])]
-        pen, note = conflict_penalty(m, siblings, now)
+        siblings = slots[_slot_key(m)]
+        pen, note = conflict_penalty(m, siblings, now, parse_values)
         score = rel * conf * imp * fresh * ctx * pen
         scored.append(
             {
@@ -389,8 +447,9 @@ def search(
     )
     if debug is not None:
         debug["candidates"] = len(cands)
+        debug["candidate_limit"] = const.MAX_CANDIDATES
+        debug["candidate_limit_reached"] = len(cands) == const.MAX_CANDIDATES
         debug["dropped_total"] = len(dropped or [])
-    store.counter_bump("search_candidates", len(cands))
     if not cands:
         return []
 
@@ -404,18 +463,16 @@ def search(
     # 同槽位分组，用于冲突惩罚
     slots: dict[tuple, list[dict]] = {}
     for m in cands:
-        slots.setdefault(
-            (m["subject_type"], m["subject_name"], m["type"], m["subtype"], m["domain_key"]), []
-        ).append(m)
+        slots.setdefault(_slot_key(m), []).append(m)
 
     eligible = stage_eligibility(cands, terms_a, terms_b, query)
     if debug is not None:
         debug.setdefault("stages", {}).update({"candidates": len(cands), "eligible": len(eligible)})
     scored = stage_ranking(eligible, slots, domain, now)
     top = stage_budget(scored, limit, debug)
-    store.counter_bump("search_hits", len(top))
-
     if count_use:
+        store.counter_bump("search_candidates", len(cands))
+        store.counter_bump("search_hits", len(top))
         for s in top:
             store.bump(s["memory"]["id"], "use_count")
     return top
@@ -433,6 +490,8 @@ def find_similar(
     user_id: str = "default",
     limit: int = 10,
     now: str | None = None,
+    scope: str | None = None,
+    task_key: str | None = None,
 ) -> list[dict]:
     """写入前的查重/冲突探测（P3 §5.1）。返回带 ``relation`` 的候选。"""
     now = now or now_iso()
@@ -442,6 +501,7 @@ def find_similar(
         slot = store.same_slot(
             subject_type=subject_type, subject_name=subject_name, type=type,
             subtype=subtype, domain_key=domain_key, user_id=user_id, limit=limit,
+            scope=scope, task_key=task_key,
         )
         # W-2.3：同槽位条目会随库增长到几百条，逐条算 relation 是另一条 O(n²) 路径
         # （每次写入 × 槽位大小）。只比较最近的 limit 条：等价/互斥判定看的是
@@ -458,6 +518,10 @@ def find_similar(
     for m in near:
         if m["id"] in seen:
             continue
+        if scope is not None and m["scope"] != scope:
+            continue
+        if m["scope"] == "task" and (not task_key or (m.get("metadata") or {}).get("task_key") != task_key):
+            continue
         rel = _relation(content, m)
         result.append({"memory": m, "relation": rel, "reason": _RELATION_REASON[rel]})
 
@@ -468,26 +532,18 @@ def find_similar(
 
 
 def _relation(content: str, memory: dict) -> str:
-    a = normalize(content)
-    b = normalize(memory.get("content") or "")
-    if a == b:
+    old_content = memory.get("content") or ""
+    if fact_text(content) == fact_text(old_content) and not _key_values_conflict(content, old_content):
         return "equivalent"
-    ka = set(split_keywords(memory.get("keywords")))
-    ta = set(segments(content))
-    if ta and ka:
-        inter = len(ta & ka) / max(1, len(ta | ka))
-        if inter >= 0.8:
-            return "equivalent"
     if _exclusive({"content": content}, memory):
         return "exclusive"
-    overlap = len(set(segments(content)) & set(segments(memory.get("content") or "")))
-    return "complementary" if overlap >= 1 else "unrelated"
+    return "complementary" if set(segments(content)) & set(segments(old_content)) else "unrelated"
 
 
 #: relation → 人话理由。查表而不是重算：``_relation`` 里有分词与归一化，
 #: 每次写入对每个候选重算两遍纯粹是浪费（profile 显示它占了 find_similar 的 55%）。
 _RELATION_REASON = {
-    "equivalent": "视为同一条事实（归一化后相同或关键词高度重合）",
+    "equivalent": "正文一致，仅有排版差异",
     "exclusive": "同槽位且互斥（极性词或关键值冲突）",
     "complementary": "同槽位且内容有交集，可考虑合并",
     "unrelated": "仅关键词邻近，不构成同一事实",

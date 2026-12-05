@@ -32,7 +32,7 @@ const require = createRequire(import.meta.url)
 const HERE = resolve(import.meta.dirname, '..', '..') // plugin/dsh-attune-memory
 const WORKSPACE = resolve(HERE, '..', '..')
 
-const DSH_INSTALL = process.env.DSH_INSTALL ?? '<DSH_INSTALL>'
+const DSH_INSTALL = process.env.DSH_INSTALL ?? (() => { throw new Error('Set DSH_INSTALL before running the contract harness') })()
 const DSH_HOME = process.env.DSH_HOME ?? (() => { throw new Error('请先设置 DSH_HOME 环境变量') })()
 const PROFILE = process.env.CONTRACT_PROFILE ?? 'contract'
 const PYTHON = process.env.CONTRACT_PYTHON ?? 'python'

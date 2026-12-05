@@ -78,6 +78,7 @@ def explain(store: Store, memory_id: str) -> dict:
         subject_type=mem["subject_type"], subject_name=mem["subject_name"],
         type=mem["type"], subtype=mem["subtype"], domain_key=mem["domain_key"],
         exclude_id=memory_id, user_id=mem["user_id"],
+        scope=mem["scope"], task_key=(mem.get("metadata") or {}).get("task_key"),
     )
     if siblings:
         related["same_slot_active"] = siblings
